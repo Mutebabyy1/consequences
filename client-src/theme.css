@@ -1,0 +1,239 @@
+@import url('https://fonts.googleapis.com/css2?family=Cinzel:wght@500;600;700&family=Spectral:ital,wght@0,400;0,500;0,600;1,400&display=swap');
+@import "tailwindcss";
+@import "tailwindcss-safe-area";
+
+@theme {
+  --text-xs: 12px;
+  --text-xs--line-height: 16px;
+  --text-sm: 14px;
+  --text-sm--line-height: 20px;
+  --text-base: 16px;
+  --text-base--line-height: 24px;
+  --text-lg: 18px;
+  --text-lg--line-height: 28px;
+  --text-xl: 20px;
+  --text-xl--line-height: 28px;
+  --text-2xl: 24px;
+  --text-2xl--line-height: 32px;
+  --text-3xl: 30px;
+  --text-3xl--line-height: 36px;
+  --text-4xl: 36px;
+  --text-4xl--line-height: 40px;
+  --text-5xl: 48px;
+  --text-5xl--line-height: 52px;
+  --font-display: "Cinzel", "Times New Roman", serif;
+  --font-body: "Spectral", Georgia, serif;
+}
+
+:root {
+  color-scheme: light dark;
+  /* Parchment day: aged paper, ink, ember */
+  --bg: #ece3d0;
+  --surface: #f6efdd;
+  --surface-alt: #e3d7bd;
+  --text: #221d16;
+  --dim: #6f6350;
+  --border: #cbbd9c;
+  --accent: #9a6414;
+  --accent-strong: #7c4f0e;
+  --danger: #a33327;
+  --good: #4c6b2f;
+  --radius: 12px;
+  --space-surface: var(--surface);
+  --space-surface-alt: var(--surface-alt);
+  --space-muted: var(--dim);
+  --space-border: var(--border);
+  --space-accent: var(--accent);
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    /* Ink night: charcoal, parchment text, ember */
+    --bg: #101216;
+    --surface: #1a1d23;
+    --surface-alt: #23262d;
+    --text: #e8e0cf;
+    --dim: #9b937f;
+    --border: #343842;
+    --accent: #e0a458;
+    --accent-strong: #f0bc76;
+    --danger: #e0655a;
+    --good: #9dc06e;
+  }
+}
+
+body {
+  font-family: var(--font-body);
+}
+
+.font-display {
+  font-family: var(--font-display);
+}
+
+/* Phone tap targets: at least 32px tall. */
+@layer base {
+  button, [role="button"], select, summary, input:not([type="checkbox"], [type="radio"]) {
+    min-height: 2rem;
+  }
+}
+
+/* Round twenty-six: every press answers. Buttons visibly depress
+   when tapped or clicked — on phone and PC alike — and keyboard
+   focus draws a clear ring. Disabled controls never pretend. */
+@layer base {
+  button:not(:disabled), [role="button"], summary {
+    transition: transform 0.07s ease, filter 0.07s ease, background-color 0.15s ease, border-color 0.15s ease;
+  }
+  button:not(:disabled):active, [role="button"]:active, summary:active {
+    transform: scale(0.97);
+    filter: brightness(1.12);
+  }
+  button:focus-visible, [role="button"]:focus-visible, a:focus-visible,
+  input:focus-visible, select:focus-visible, textarea:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 2px;
+  }
+}
+
+@keyframes rise-in {
+  from { opacity: 0; transform: translateY(10px); }
+  to { opacity: 1; transform: translateY(0); }
+}
+
+.rise-in {
+  animation: rise-in 0.45s ease both;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .rise-in { animation: none; }
+}
+
+/* Round twenty-four accessibility switches (player settings, applied
+   as classes on <html> by the app):
+   .rm — reduced motion: nothing animates or transitions, ever.
+   .it — instant text: story blocks appear at once, no fade/rise.
+   .bt — bigger tap targets: every button grows to a full 44px. */
+:root.rm *, :root.rm *::before, :root.rm *::after {
+  animation: none !important;
+  transition: none !important;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  button:not(:disabled):active, [role="button"]:active, summary:active {
+    transform: none;
+  }
+}
+
+:root.it .rise-in {
+  animation: none;
+}
+
+@layer base {
+  :root.bt button, :root.bt [role="button"], :root.bt select, :root.bt summary {
+    min-height: 2.75rem;
+  }
+}
+
+/* High contrast (player setting, toggled on the title screen): maximum
+   separation between ink, paper, and signal colors in both schemes. */
+:root.hc {
+  --bg: #ffffff;
+  --surface: #ffffff;
+  --surface-alt: #e9e2cf;
+  --text: #000000;
+  --dim: #3a332a;
+  --border: #6b5d43;
+  --accent: #7a4d00;
+  --accent-strong: #5f3c00;
+  --danger: #8f1d12;
+  --good: #2f5216;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root.hc {
+    --bg: #000000;
+    --surface: #0a0a0a;
+    --surface-alt: #1e1e1e;
+    --text: #ffffff;
+    --dim: #d3c9b2;
+    --border: #96876a;
+    --accent: #ffc266;
+    --accent-strong: #ffd28f;
+    --danger: #ff8a7a;
+    --good: #b5e388;
+  }
+}
+
+/* Round thirty-four: THE REALM TAKES THE PAGE. When the Warden
+   themselves stands in the afterlife, the whole game wears the
+   place — a full theme change, not a tint. The app toggles these
+   classes on <html> and sets the realm's own art as the body
+   background; the page wrapper goes translucent so the realm
+   shows through around every panel, and every token swaps, so
+   the Activity / Notes / News / Inbox organization reads the
+   same under either sky. Leaving the afterlife (heir, new soul,
+   or the Ghost's return) removes the classes and Vesskar's own
+   parchment-and-ink comes back untouched.
+   .realm-depth-0..3 deepens the Undertide as the stages descend:
+   the further down the Warden climbs, the darker the water. */
+:root.realm-undertide {
+  color-scheme: dark;
+  --bg: #05090b;
+  --surface: #0a151a;
+  --surface-alt: #10222a;
+  --text: #d3e4e6;
+  --dim: #84a3ab;
+  --border: #26505e;
+  --accent: #5fc3d4;
+  --accent-strong: #9be2ee;
+  --danger: #e0655a;
+  --good: #8fd49a;
+}
+:root.realm-undertide.realm-depth-1 {
+  --bg: #04070a;
+  --surface: #081218;
+  --surface-alt: #0d1c24;
+  --border: #1d4553;
+}
+:root.realm-undertide.realm-depth-2 {
+  --bg: #030507;
+  --surface: #060e13;
+  --surface-alt: #0a171f;
+  --border: #173a47;
+  --accent: #4fb0c4;
+}
+:root.realm-undertide.realm-depth-3 {
+  --bg: #020304;
+  --surface: #04090d;
+  --surface-alt: #071219;
+  --border: #12303d;
+  --accent: #43a3b8;
+  --text: #c2d8da;
+}
+:root.realm-bright {
+  color-scheme: light;
+  --bg: #f6ead0;
+  --surface: #fffaf0;
+  --surface-alt: #f2e2ba;
+  --text: #40331a;
+  --dim: #7d6a44;
+  --border: #d8bf85;
+  --accent: #a87b16;
+  --accent-strong: #86600d;
+  --danger: #a33327;
+  --good: #4c6b2f;
+}
+:root.realm-undertide body,
+:root.realm-bright body {
+  background-color: var(--bg);
+  background-size: cover;
+  background-position: center;
+  background-attachment: fixed;
+  background-repeat: no-repeat;
+}
+:root.realm-undertide .min-h-screen {
+  background-color: color-mix(in srgb, var(--bg) 84%, transparent);
+}
+:root.realm-bright .min-h-screen {
+  background-color: color-mix(in srgb, var(--bg) 78%, transparent);
+}
