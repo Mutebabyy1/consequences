@@ -6889,6 +6889,11 @@ export function App() {
       actionText: string;
       sceneSnapshot: Scene;
       stateSnapshot: GameState;
+      // Version 36: the scene's clickable choices, when (and only
+      // when) they are actually on the table at submit time — the
+      // server matches a typed paraphrase against them before the
+      // judge ever hears the action.
+      choicesOnTable: Choice[];
     }) => {
       const paragraphs = bodyText(args.sceneSnapshot, args.stateSnapshot);
       const st = args.stateSnapshot;
@@ -7015,6 +7020,11 @@ export function App() {
             .join("; ")
         ).slice(0, 3900),
         playerAction: args.actionText,
+        choices: args.choicesOnTable.map((c) => ({
+          id: c.id,
+          label: c.label,
+          detail: c.detail ?? "",
+        })),
         context: context.slice(0, 3900),
         stats: {
           reputation: args.stateSnapshot.reputation,
@@ -7044,6 +7054,21 @@ export function App() {
           : "The harbor didn't answer that one. Try again, or pick a choice above.",
       ),
     onSuccess: (result: FreeformResult, args) => {
+      // Version 36: the server recognized the typed words as one of
+      // the scene's own choices (a clear paraphrase, matched before
+      // the judge). Resolve it through the exact clicked-choice path
+      // — authored outcome, authored effects, authored next scene,
+      // ledger entry like any clicked choice — and nothing else.
+      if (result.matchedChoiceId) {
+        const choice = args.sceneSnapshot.choices.find(
+          (c) => c.id === result.matchedChoiceId,
+        );
+        if (choice) {
+          setFreeText("");
+          chooseOption(choice);
+          return;
+        }
+      }
       if (!save) return;
       // One typed act, one resolution: a snapshot already resolved
       // (a double-submitted act, or a moment the Warden has already
@@ -7138,10 +7163,27 @@ export function App() {
       setFreeText("");
       return;
     }
+    // Version 36: preset matching applies only where the scene's
+    // choices are actually on the table — the plain scene view, no
+    // outcome waiting, no event interrupting, and none of the
+    // situations (arrest, captivity, a sentence) that replace the
+    // scene with their own screen. Everywhere else the typed box
+    // sends no choices and the judge hears the action exactly as
+    // before.
+    const choicesOnTable =
+      screen === "game" &&
+      !outcome &&
+      !activeEvent &&
+      !run.arrestPending &&
+      run.sentence <= 0 &&
+      run.r17.capture?.who !== "warden"
+        ? scene.choices.filter((c) => !c.visibleWhen || c.visibleWhen(run))
+        : [];
     freeformMutation.mutate({
       actionText: text,
       sceneSnapshot: scene,
       stateSnapshot: run,
+      choicesOnTable,
     });
   };
 
