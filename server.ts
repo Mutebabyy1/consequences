@@ -6,15 +6,20 @@
 //     ({ action, args } -> { data }, the exact protocol the game's own
 //     client speaks — see client-src/api.ts)
 //   - persists everything to a local SQLite file (see lib/ctx.ts)
+//   - serves ONE private page at /stats: the owner's player counter.
+//     It exists only while STATS_PASSWORD is set in the environment;
+//     without it the route answers 404 like any path that was never
+//     built. Nothing in the game links to it or mentions it.
 //
 // Configuration is environment-only: PORT (set by Railway/Render),
-// DATA_DIR, OPENAI_API_KEY / OPENAI_BASE_URL / OPENAI_MODEL. No secrets
-// or dev values are baked in.
+// DATA_DIR, OPENAI_API_KEY / OPENAI_BASE_URL / OPENAI_MODEL,
+// STATS_PASSWORD. No secrets or dev values are baked in.
 
+import { createHash, timingSafeEqual } from "node:crypto";
 import { existsSync } from "node:fs";
 import { join, normalize } from "node:path";
 import { Actions } from "./game/actions";
-import { makeCtx } from "./lib/ctx";
+import { ledgerStatRows, makeCtx } from "./lib/ctx";
 
 const PORT = Number(process.env.PORT || 3000);
 const PUBLIC_DIR = join(import.meta.dir, "public");
@@ -110,11 +115,202 @@ function serveStatic(pathname: string): Response {
   });
 }
 
+// ---------------------------------------------------------------------
+// /stats — the owner's private player counter.
+//
+// Counts come from the game's own saved data (the game_saves ledger
+// rows and their creation/update timestamps), never from request
+// logs. Counts only: no names, no save contents, nothing about any
+// individual player. The password is compared server-side against
+// the STATS_PASSWORD environment variable; its value appears nowhere
+// in this package. A wrong password gets a plain "wrong password"
+// and nothing else — no counts, no hints.
+// ---------------------------------------------------------------------
+
+const NY_TZ = "America/New_York";
+
+const STATS_PAGE_STYLE = `
+  body { font-family: Georgia, 'Times New Roman', serif; margin: 0; padding: 24px 16px 40px; background: #101216; color: #e8e0cf; }
+  main { max-width: 430px; margin: 0 auto; }
+  h1 { font-size: 22px; letter-spacing: 0.08em; text-transform: uppercase; color: #e0a458; }
+  .stat { border: 1px solid #343842; border-radius: 12px; background: #1a1d23; padding: 16px; margin: 12px 0; }
+  .num { display: block; font-size: 44px; font-weight: 700; line-height: 1.1; }
+  .label { display: block; margin-top: 4px; font-size: 15px; color: #9b937f; }
+  .when { margin-top: 20px; font-size: 14px; color: #9b937f; }
+  label { display: block; font-size: 15px; margin-bottom: 8px; }
+  input { width: 100%; box-sizing: border-box; min-height: 48px; font-size: 17px; padding: 10px 12px; border-radius: 10px; border: 1px solid #343842; background: #1a1d23; color: #e8e0cf; }
+  button { width: 100%; min-height: 48px; margin-top: 12px; font-size: 16px; font-weight: 700; border: 0; border-radius: 10px; background: #e0a458; color: #101216; }
+`;
+
+const STATS_FORM = `<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Stats</title>
+<style>${STATS_PAGE_STYLE}</style>
+</head>
+<body>
+<main>
+<h1>Stats</h1>
+<form method="post" action="/stats">
+  <label for="pw">Password</label>
+  <input id="pw" name="password" type="password" autocomplete="current-password" required>
+  <button type="submit">See the counts</button>
+</form>
+</main>
+</body>
+</html>`;
+
+function statsHtml(body: string, status = 200): Response {
+  return new Response(body, {
+    status,
+    headers: {
+      "content-type": "text/html; charset=utf-8",
+      "cache-control": "no-store",
+    },
+  });
+}
+
+function statsPasswordOk(given: string): boolean {
+  const expected = process.env.STATS_PASSWORD ?? "";
+  // Hash both sides so the comparison is constant-time and never
+  // touches the raw values' lengths.
+  const a = createHash("sha256").update(given, "utf8").digest();
+  const b = createHash("sha256").update(expected, "utf8").digest();
+  return timingSafeEqual(a, b);
+}
+
+// The UTC offset (ms) of America/New_York at the given instant.
+function nyOffsetMs(utcMs: number): number {
+  const parts = new Intl.DateTimeFormat("en-US", {
+    timeZone: NY_TZ,
+    hourCycle: "h23",
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+    hour: "2-digit",
+    minute: "2-digit",
+    second: "2-digit",
+  }).formatToParts(new Date(utcMs));
+  const p: Record<string, number> = {};
+  for (const part of parts) {
+    if (part.type !== "literal") p[part.type] = Number(part.value);
+  }
+  const wallAsUtc = Date.UTC(
+    p.year ?? 1970,
+    (p.month ?? 1) - 1,
+    p.day ?? 1,
+    p.hour ?? 0,
+    p.minute ?? 0,
+    p.second ?? 0,
+  );
+  return wallAsUtc - Math.floor(utcMs / 1000) * 1000;
+}
+
+// The UTC instant of the current America/New_York midnight.
+function nyMidnightMs(nowMs: number): number {
+  const parts = new Intl.DateTimeFormat("en-US", {
+    timeZone: NY_TZ,
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+  }).formatToParts(new Date(nowMs));
+  const p: Record<string, number> = {};
+  for (const part of parts) {
+    if (part.type !== "literal") p[part.type] = Number(part.value);
+  }
+  const guess = Date.UTC(p.year ?? 1970, (p.month ?? 1) - 1, p.day ?? 1, 0, 0, 0);
+  // Resolve the offset at the guess, then once more at the result —
+  // one refinement covers the days the clocks move (the changeover
+  // happens at 2am local, never at midnight itself).
+  const start = guess - nyOffsetMs(guess);
+  return guess - nyOffsetMs(start);
+}
+
+function statsCountsPage(): string {
+  const now = Date.now();
+  const rows = ledgerStatRows();
+  const midnight = nyMidnightMs(now);
+  const weekAgo = now - 7 * 24 * 3600 * 1000;
+  const dayAgo = now - 24 * 3600 * 1000;
+  const total = rows.length;
+  const today = rows.filter(
+    (r) => r.createdAtMs !== null && r.createdAtMs >= midnight,
+  ).length;
+  const week = rows.filter(
+    (r) => r.createdAtMs !== null && r.createdAtMs >= weekAgo,
+  ).length;
+  const played = rows.filter((r) => r.updatedAtMs >= dayAgo).length;
+  const pulled = new Intl.DateTimeFormat("en-US", {
+    timeZone: NY_TZ,
+    weekday: "long",
+    year: "numeric",
+    month: "long",
+    day: "numeric",
+    hour: "numeric",
+    minute: "2-digit",
+    second: "2-digit",
+    timeZoneName: "short",
+  }).format(new Date(now));
+  const stat = (num: number, label: string) =>
+    `  <div class="stat"><span class="num">${num}</span><span class="label">${label}</span></div>`;
+  return `<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Player counts</title>
+<style>${STATS_PAGE_STYLE}</style>
+</head>
+<body>
+<main>
+<h1>Player counts</h1>
+${stat(total, "Players ever — ledgers created, all time")}
+${stat(today, "New players today")}
+${stat(week, "New players — last 7 days")}
+${stat(played, "Played in the last 24 hours")}
+<p class="when">Numbers pulled ${pulled} (America/New_York).</p>
+</main>
+</body>
+</html>`;
+}
+
+async function handleStats(req: Request): Promise<Response> {
+  // No password configured on this host: the page does not exist.
+  if (!process.env.STATS_PASSWORD) {
+    return new Response("Not found", { status: 404 });
+  }
+  if (req.method === "GET" || req.method === "HEAD") {
+    return statsHtml(STATS_FORM);
+  }
+  if (req.method !== "POST") return new Response("Not found", { status: 404 });
+  let given = "";
+  try {
+    const form = await req.formData();
+    const value = form.get("password");
+    given = typeof value === "string" ? value : "";
+  } catch {
+    given = "";
+  }
+  if (!statsPasswordOk(given)) {
+    return new Response("wrong password", {
+      status: 401,
+      headers: {
+        "content-type": "text/plain; charset=utf-8",
+        "cache-control": "no-store",
+      },
+    });
+  }
+  return statsHtml(statsCountsPage());
+}
+
 const server = Bun.serve({
   port: PORT,
   hostname: "0.0.0.0",
   async fetch(req) {
     const url = new URL(req.url);
+    if (url.pathname === "/stats") return handleStats(req);
     if (url.pathname === "/healthz") return json({ ok: true });
     if (req.method === "POST" && url.pathname.endsWith("/actions")) {
       return handleAction(req);

@@ -1,6 +1,6 @@
 # Deploying Consequences — Railway or Render
 
-This folder is the complete game (Version 36, everything included) packaged
+This folder is the complete game (Version 37, everything included) packaged
 to run on a normal web host. One process serves the game page **and** runs
 the multiplayer server — shared worlds, join codes, dawn settlement, chat,
 trades, trials, framing, all of it. Nothing about the game changes.
@@ -87,6 +87,7 @@ on — leave it off so your testers never hit a sleeping server.
 | `OPENAI_API_KEY` | optional | Powers the "type anything" freeform judge (solo, Creator free play, multiplayer freeform). Any OpenAI-compatible provider works. |
 | `OPENAI_MODEL` | optional | Model for the freeform judge. Default `gpt-4o-mini`. |
 | `OPENAI_BASE_URL` | optional | Provider endpoint. Default `https://api.openai.com/v1`. |
+| `STATS_PASSWORD` | optional | Your own password for the private player counter at `/stats` (counts only, from the game's own saves). Leave unset and the page does not exist. Never write the value into any file — set it here, on the host, only. |
 
 No other configuration exists. There are no secrets baked into this
 package and no accounts system — Wardens are identified by a key stored
