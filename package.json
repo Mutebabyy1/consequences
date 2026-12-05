@@ -1,0 +1,14 @@
+{
+  "dependencies": {
+    "@hatch/space-sdk": "file:./shim-sdk",
+    "drizzle-orm": "0.45.2",
+    "zod": "4.4.3"
+  },
+  "name": "consequences",
+  "private": true,
+  "scripts": {
+    "start": "bun run server.ts"
+  },
+  "type": "module",
+  "version": "35.0.0"
+}
