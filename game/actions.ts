@@ -13,6 +13,7 @@
 import { defineAction, z, type ActionsModule, type Ctx } from "@hatch/space-sdk";
 import { desc, eq } from "drizzle-orm";
 import * as schema from "./schema";
+import { matchPresetChoice } from "./presetMatch";
 
 const NPC_IDS = [
   "mara",
@@ -96,6 +97,16 @@ const freeformResultSchema = z.object({
   factionDeltas: z.array(z.object({ faction: z.string(), delta: z.number() })),
   worldNote: z.string(),
   newFlag: z.string(),
+});
+
+// Version 36: resolveFreeform's response adds matchedChoiceId — when
+// the typed action confidently matches one of the scene's preset
+// choices, it carries that choice's id and every other field is
+// inert; the client resolves the choice through the exact
+// clicked-choice path, authored outcome and all. Empty string means
+// no match: the result is an ordinary judged freeform outcome.
+const freeformResponseSchema = freeformResultSchema.extend({
+  matchedChoiceId: z.string(),
 });
 
 type FreeformResult = z.infer<typeof freeformResultSchema>;
@@ -261,12 +272,26 @@ export const Actions = {
 
   resolveFreeform: defineAction({
     description:
-      "Judges a freeform action or line of dialogue the player typed in the current scene, returning outcome narration and bounded effects on stats, characters, and factions.",
+      "Judges a freeform action or line of dialogue the player typed in the current scene, returning outcome narration and bounded effects on stats, characters, and factions. Before judging, a typed action that clearly paraphrases one of the scene's preset choices is matched to that choice instead (matchedChoiceId), so it resolves with the choice's authored outcome even when no inference key is configured.",
     request: z.object({
       chapter: z.number().int().min(1).max(3),
       sceneTitle: z.string().min(1).max(200),
       sceneText: z.string().min(1).max(4000),
       playerAction: z.string().trim().min(1).max(500),
+      // The preset choices on the table right now (only those the
+      // player could actually click), for preset matching. Empty when
+      // the typed box is showing somewhere choices are not on the
+      // table (an event, a trial, a cell) — no matching happens then.
+      choices: z
+        .array(
+          z.object({
+            id: z.string().min(1).max(80),
+            label: z.string().min(1).max(300),
+            detail: z.string().max(500).default(""),
+          }),
+        )
+        .max(12)
+        .default([]),
       stats: z.object({
         reputation: z.number(),
         karma: z.number(),
@@ -282,8 +307,28 @@ export const Actions = {
       flags: z.array(z.string()).max(200),
       context: z.string().max(4000).optional(),
     }),
-    response: freeformResultSchema,
+    response: freeformResponseSchema,
     async handler(ctx, args) {
+      // Version 36 — preset matching, BEFORE the judge: if the typed
+      // action is a clear paraphrase of one of the choices on the
+      // table, answer with that choice's id and let the client resolve
+      // it exactly as if the choice had been clicked. This runs with
+      // no inference key configured (it never reaches inference),
+      // which is the point: on a keyless host the judge's offline
+      // answer would otherwise swallow the authored outcome whole.
+      // No confident match → fall through to the judge, unchanged.
+      const matchedChoiceId = matchPresetChoice(args.playerAction, args.choices);
+      if (matchedChoiceId) {
+        return {
+          narration: "",
+          statDeltas: { karma: 0, reputation: 0, power: 0, wealth: 0 },
+          npcDeltas: [],
+          factionDeltas: [],
+          worldNote: "",
+          newFlag: "",
+          matchedChoiceId,
+        };
+      }
       const relText = args.relationships
         .map((r) => `${r.name} (${r.npc}): ${r.value}`)
         .join("; ");
@@ -338,7 +383,7 @@ export const Actions = {
           newFlag: z.string(),
         }),
       });
-      return sanitize(result);
+      return { ...sanitize(result), matchedChoiceId: "" };
     },
   }),
 
