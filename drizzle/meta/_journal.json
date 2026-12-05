@@ -36,6 +36,13 @@
       "when": 1795941455347,
       "tag": "0005_creator_character_identity",
       "breakpoints": true
+    },
+    {
+      "idx": 5,
+      "version": "6",
+      "when": 1796498948907,
+      "tag": "0006_add_ledger_created_at",
+      "breakpoints": true
     }
   ]
 }
