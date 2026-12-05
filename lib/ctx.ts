@@ -153,6 +153,37 @@ async function complete(prompt: string, opts: InferenceOpts) {
 
 // ---------------------------------------------------------------------
 
+// ---------------------------------------------------------------------
+// Owner stats (read only by server.ts's private /stats page)
+// ---------------------------------------------------------------------
+
+export interface LedgerStatRow {
+  createdAtMs: number | null;
+  updatedAtMs: number;
+}
+
+// Every ledger row's two timestamps, nothing else — no save contents,
+// no names. Rows created before the created_at column existed report
+// null there: their creation day was never recorded, and the stats
+// page counts them in the all-time total only rather than guessing.
+export function ledgerStatRows(): LedgerStatRow[] {
+  const cols = sqlite
+    .query<{ name: string }, []>("PRAGMA table_info(game_saves)")
+    .all();
+  const hasCreated = cols.some((c) => c.name === "created_at");
+  const rows = sqlite
+    .query<{ created_at: number | null; updated_at: number }, []>(
+      hasCreated
+        ? "SELECT created_at, updated_at FROM game_saves"
+        : "SELECT NULL AS created_at, updated_at FROM game_saves",
+    )
+    .all();
+  return rows.map((r) => ({
+    createdAtMs: typeof r.created_at === "number" ? r.created_at : null,
+    updatedAtMs: r.updated_at,
+  }));
+}
+
 export function makeCtx() {
   return {
     // game/actions.ts calls ctx.db<typeof schema>() — a generic call in
