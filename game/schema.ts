@@ -9,6 +9,11 @@ import { integer, sqliteTable, text } from "drizzle-orm/sqlite-core";
 export const gameSaves = sqliteTable("game_saves", {
   id: integer("id").primaryKey(),
   data: text("data").notNull(),
+  // When this ledger was first created. Set once, on the insert that
+  // brings the ledger into being; later saves never move it. Rows that
+  // predate the column stay null — their creation day is not recorded
+  // anywhere, and nothing downstream pretends otherwise.
+  createdAt: integer("created_at", { mode: "timestamp_ms" }),
   updatedAt: integer("updated_at", { mode: "timestamp_ms" })
     .notNull()
     .$defaultFn(() => new Date()),

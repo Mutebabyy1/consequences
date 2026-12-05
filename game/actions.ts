@@ -246,9 +246,13 @@ export const Actions = {
     response: z.object({ ok: z.literal(true) }),
     async handler(ctx, args) {
       const db = ctx.db<typeof schema>();
+      // createdAt is written only by the insert itself: the first save
+      // a ledger ever receives stamps its creation; every later save
+      // updates data/updatedAt and leaves the creation stamp alone.
+      const now = new Date();
       await db
         .insert(schema.gameSaves)
-        .values({ id: args.slot, data: args.data, updatedAt: new Date() })
+        .values({ id: args.slot, data: args.data, createdAt: now, updatedAt: now })
         .onConflictDoUpdate({
           target: schema.gameSaves.id,
           set: { data: args.data, updatedAt: new Date() },
