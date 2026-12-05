@@ -8,10 +8,11 @@
 import { CAST, type Effects, type GameState } from "./types";
 import { districtById } from "./systems";
 
-export const GAME_VERSION = "36";
-export const GAME_VERSION_LABEL = "Round Thirty-Six — Your Words, Taken at Their Word";
+export const GAME_VERSION = "37";
+export const GAME_VERSION_LABEL = "Round Thirty-Seven — Under the Deck";
 
 export const WHATS_NEW: string[] = [
+  "A below-decks round: nothing about how the harbor plays has changed — no new streets, no new faces, no moved numbers, no touched balance. The work this round went into the game's own housekeeping, the sort players never see and never need to. Every ledger, world, and Warden stands exactly where the last round left it.",
   "Typed words count in full now: if you type a clear paraphrase of one of the choices on the table — your own wording of the very move a button offers — the game resolves it as that choice, with its real authored outcome, its real effects, and its real next scene, exactly as if you had clicked it. The match is conservative: it fires only when one choice is the clear, unambiguous winner, and anything doubtful still goes to the judge as before. This works with no AI key configured, too — a typed paraphrase never again loses the authored answer to an offline shrug.",
   "The harbor is organized now — every shelf, not just the new ones: each tab carries a labeled sub-shelf bar and shows one section at a time, with counts and badges riding in the sub-tab labels, so nothing hides in one long scroll. Four dedicated homes stand since the last round: Activity (only what has happened, chapter by chapter), News (the city right now, the Harbor Press, and the Rumor Mill — and nothing else), the Inbox (NPC texts and physical letters, with the unread count on the tab), and Notes (notices, world notes, and your journal).",
   "The afterlife is a real thing now, not just a story: every dead soul is tracked in the afterlife book — the good rest on the Bright Shore and guide the living (warnings, testimony, a real timed blessing), everyone else climbs the Undertide one stage per dawn, and a soul that passes all seven returns as a Ghost with a haunting of its own. The Guardian Angel is a true 4% roll at the very edge of death — a named good soul reaches down, and heaven is silent for fourteen dawns after. And purging is FINAL: a purged soul is unmade, gone forever, with the stakes printed on the button before you commit. While you yourself stand in the afterlife, the whole game wears the realm — the Undertide deepens as you descend, the Bright Shore is all gold light — and Vesskar's own colors return the moment a road leads back.",
