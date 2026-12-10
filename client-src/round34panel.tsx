@@ -37,7 +37,7 @@ type Act = (r: { state: GameState; note: string }) => void;
 const btn =
   "font-display min-h-9 rounded-lg border border-[var(--border)] px-2.5 py-1.5 text-[10px] font-semibold tracking-widest uppercase disabled:opacity-40";
 const btnAccent =
-  "font-display min-h-9 rounded-lg bg-[var(--accent)] px-2.5 py-1.5 text-[10px] font-bold tracking-widest text-[#101216] uppercase disabled:opacity-40";
+  "font-display min-h-9 rounded-lg bg-[var(--accent)] px-2.5 py-1.5 text-[10px] font-bold tracking-widest text-[var(--on-accent)] uppercase disabled:opacity-40";
 const lbl = "font-display text-[10px] font-bold tracking-widest text-[var(--dim)] uppercase";
 const inputCls =
   "w-full rounded-lg border border-[var(--border)] bg-[var(--surface)] px-3 py-2 text-sm";
@@ -51,10 +51,17 @@ const inputCls =
 export function ActivityPanel({ state }: { state: GameState }) {
   const [chapter, setChapter] = useState<number>(0); // 0 = all
   const [shown, setShown] = useState(15);
+  const [query, setQuery] = useState("");
   const entries = useMemo(() => {
     const all = [...state.chronicle].reverse();
-    return chapter === 0 ? all : all.filter((e) => e.chapter === chapter);
-  }, [state.chronicle, chapter]);
+    const q = query.trim().toLowerCase();
+    return all.filter(
+      (e) =>
+        (chapter === 0 || e.chapter === chapter) &&
+        (q === "" ||
+          `${e.sceneTitle} ${e.action} ${e.outcome}`.toLowerCase().includes(q)),
+    );
+  }, [state.chronicle, chapter, query]);
   const chapters = useMemo(
     () => [...new Set(state.chronicle.map((e) => e.chapter))].sort((a, b) => a - b),
     [state.chronicle],
@@ -76,8 +83,21 @@ export function ActivityPanel({ state }: { state: GameState }) {
           </button>
         ))}
       </div>
+      {state.chronicle.length > 15 && (
+        <>
+          <label className="sr-only" htmlFor="activity-search">Search activity</label>
+          <input
+            id="activity-search"
+            type="search"
+            value={query}
+            onChange={(e) => { setQuery(e.target.value); setShown(15); }}
+            placeholder="Search what happened…"
+            className="mt-3 w-full rounded-lg border border-[var(--border)] bg-[var(--bg)] px-3 py-2 text-[15px]"
+          />
+        </>
+      )}
       {entries.length === 0 ? (
-        <p className="mt-3 text-sm text-[var(--dim)]">Nothing recorded yet. The harbor is watching your first move.</p>
+        <p className="mt-3 text-sm text-[var(--dim)]">{state.chronicle.length === 0 ? "Nothing recorded yet. The harbor is watching your first move." : "Nothing here matches that search."}</p>
       ) : (
         <>
           <ol className="mt-3 space-y-3">
@@ -112,6 +132,11 @@ export function ActivityPanel({ state }: { state: GameState }) {
 
 export function NotesPanel({ state }: { state: GameState }) {
   const [tab, setTab] = useState<"notices" | "world" | "journal">("notices");
+  const [shown, setShown] = useState(15);
+  const pick = (id: "notices" | "world" | "journal") => {
+    setTab(id);
+    setShown(15);
+  };
   return (
     <Panel title="🗒 Notes">
       <div className="flex flex-wrap gap-1.5" role="tablist" aria-label="Notes sections">
@@ -122,7 +147,7 @@ export function NotesPanel({ state }: { state: GameState }) {
             ["journal", `Journal (${state.journal.length})`],
           ] as const
         ).map(([id, label]) => (
-          <button key={id} type="button" role="tab" aria-selected={tab === id} className={tab === id ? btnAccent : btn} onClick={() => setTab(id)}>
+          <button key={id} type="button" role="tab" aria-selected={tab === id} className={tab === id ? btnAccent : btn} onClick={() => pick(id)}>
             {label}
           </button>
         ))}
@@ -132,22 +157,36 @@ export function NotesPanel({ state }: { state: GameState }) {
           state.notices.length === 0 ? (
             <p className="text-sm text-[var(--dim)]">No notices waiting. Reports from allies, the road, and the world land here as they come in.</p>
           ) : (
-            <ul className="space-y-2">
-              {state.notices.map((n, i) => (
-                <li key={i} className="rounded-lg bg-[var(--surface-alt)] px-3 py-2 text-sm leading-relaxed">{n}</li>
-              ))}
-            </ul>
+            <>
+              <ul className="space-y-2">
+                {state.notices.slice(0, shown).map((n, i) => (
+                  <li key={i} className="rounded-lg bg-[var(--surface-alt)] px-3 py-2 text-sm leading-relaxed">{n}</li>
+                ))}
+              </ul>
+              {state.notices.length > shown && (
+                <button type="button" className={`${btn} mt-2`} onClick={() => setShown((n) => n + 15)}>
+                  Show more ({state.notices.length - shown} older notices)
+                </button>
+              )}
+            </>
           )
         )}
         {tab === "world" && (
           state.worldNotes.length === 0 ? (
             <p className="text-sm text-[var(--dim)]">The world has noted nothing yet. What the city itself remembers about your deeds will be written here.</p>
           ) : (
-            <ul className="space-y-2">
-              {[...state.worldNotes].reverse().map((n, i) => (
-                <li key={i} className="rounded-lg bg-[var(--surface-alt)] px-3 py-2 text-sm leading-relaxed">{n}</li>
-              ))}
-            </ul>
+            <>
+              <ul className="space-y-2">
+                {[...state.worldNotes].reverse().slice(0, shown).map((n, i) => (
+                  <li key={i} className="rounded-lg bg-[var(--surface-alt)] px-3 py-2 text-sm leading-relaxed">{n}</li>
+                ))}
+              </ul>
+              {state.worldNotes.length > shown && (
+                <button type="button" className={`${btn} mt-2`} onClick={() => setShown((n) => n + 15)}>
+                  Show more ({state.worldNotes.length - shown} older notes)
+                </button>
+              )}
+            </>
           )
         )}
         {tab === "journal" && (
@@ -155,7 +194,7 @@ export function NotesPanel({ state }: { state: GameState }) {
             <p className="text-sm text-[var(--dim)]">No journal pages yet. The Warden writes when a line is crossed — a death, a betrayal, a chapter's turn. The full book also lives in the Library.</p>
           ) : (
             <ul className="space-y-3">
-              {[...state.journal].reverse().slice(0, 20).map((j, i) => (
+              {[...state.journal].reverse().slice(0, shown).map((j, i) => (
                 <li key={i} className="border-b border-[var(--border)] pb-2 last:border-0">
                   <p className="text-sm font-semibold">{j.title} <span className="text-xs font-normal text-[var(--dim)]">· day {j.day}</span></p>
                   <p className="mt-0.5 text-sm leading-relaxed text-[var(--dim)]">{j.text}</p>
@@ -163,6 +202,11 @@ export function NotesPanel({ state }: { state: GameState }) {
               ))}
             </ul>
           )
+        )}
+        {tab === "journal" && state.journal.length > shown && (
+          <button type="button" className={`${btn} mt-2`} onClick={() => setShown((n) => n + 15)}>
+            Show more ({state.journal.length - shown} older pages)
+          </button>
         )}
       </div>
     </Panel>
@@ -205,6 +249,8 @@ export function InboxPanel({ state, act }: { state: GameState; act: Act }) {
   const [tab, setTab] = useState<"threads" | "letters">("threads");
   const [threadId, setThreadId] = useState<string>("");
   const [draft, setDraft] = useState("");
+  const [threadQuery, setThreadQuery] = useState("");
+  const [lettersShown, setLettersShown] = useState(15);
   const actState = (st: GameState) => act({ state: st, note: "" });
   const unread = unreadInbox(s);
   const threads = useMemo(
@@ -232,8 +278,27 @@ export function InboxPanel({ state, act }: { state: GameState; act: Act }) {
           )}
           {threads.length > 0 && (
             <>
+              {threads.length > 8 && (
+                <>
+                  <label className="sr-only" htmlFor="thread-search">Search conversations</label>
+                  <input
+                    id="thread-search"
+                    type="search"
+                    value={threadQuery}
+                    onChange={(e) => setThreadQuery(e.target.value)}
+                    placeholder="Search conversations…"
+                    className="mb-2 w-full rounded-lg border border-[var(--border)] bg-[var(--bg)] px-3 py-2 text-[15px]"
+                  />
+                </>
+              )}
               <div className="flex flex-wrap gap-2">
-                {threads.map((t) => (
+                {threads
+                  .filter(
+                    (t) =>
+                      threadQuery.trim() === "" ||
+                      npcName(t.npcId).toLowerCase().includes(threadQuery.trim().toLowerCase()),
+                  )
+                  .map((t) => (
                   <button key={t.npcId} type="button" className={activeThread?.npcId === t.npcId ? btnAccent : btn} onClick={() => { setThreadId(t.npcId); actState(markThreadRead(s, t.npcId)); }}>
                     {npcName(t.npcId)}{t.unread > 0 ? ` · ${t.unread} new` : ""}{r.muted.includes(t.npcId) ? " · muted" : ""}
                   </button>
@@ -274,13 +339,18 @@ export function InboxPanel({ state, act }: { state: GameState; act: Act }) {
       {tab === "letters" && (
         <div className="mt-3 flex flex-col gap-2">
           {r.letters.length === 0 && <p className="text-sm text-[var(--dim)]">No letters at the base yet. Summons, threats, love letters, Registry notices, and warnings from the returned dead all arrive here, on paper, in ink.</p>}
-          {[...r.letters].reverse().map((l) => (
+          {[...r.letters].reverse().slice(0, lettersShown).map((l) => (
             <div key={l.id} className="rounded-lg border border-[var(--border)] p-3">
               <p className="text-sm"><strong>{l.subject}</strong> — {l.fromName} · day {l.day}{l.read ? "" : " · UNREAD"}</p>
               <p className="mt-1 text-sm">{l.body}</p>
               {!l.read && <button type="button" className={`${btn} mt-1`} onClick={() => actState(markLetterRead(s, l.id))}>Mark read</button>}
             </div>
           ))}
+          {r.letters.length > lettersShown && (
+            <button type="button" className={`${btn} self-start`} onClick={() => setLettersShown((n) => n + 15)}>
+              Show more ({r.letters.length - lettersShown} older letters)
+            </button>
+          )}
         </div>
       )}
     </Panel>
@@ -295,6 +365,7 @@ export function InboxPanel({ state, act }: { state: GameState; act: Act }) {
 
 export function AfterlifePanel({ state, act }: { state: GameState; act: Act }) {
   const [tab, setTab] = useState<"ghosts" | "bright" | "undertide" | "angel">("ghosts");
+  const [confirmPurge, setConfirmPurge] = useState<string>("");
   const souls = Object.values(state.r34.souls);
   const ghosts = souls.filter((x) => x.place === "ghost");
   const bright = souls.filter((x) => x.place === "bright");
@@ -343,9 +414,20 @@ export function AfterlifePanel({ state, act }: { state: GameState; act: Act }) {
                       Hear their testimony
                     </button>
                   )}
-                  <button type="button" className={btn} onClick={() => act(purgeGhost(state, g.npcId, rng))}>
-                    Purge them — FOREVER ({Math.min(80, 55 + Math.floor((state.factions.temple ?? 0) / 5))}%)
-                  </button>
+                  {confirmPurge === g.npcId ? (
+                    <>
+                      <button type="button" className={btn} onClick={() => { setConfirmPurge(""); act(purgeGhost(state, g.npcId, rng)); }}>
+                        Yes — unmake {g.name} forever ({Math.min(80, 55 + Math.floor((state.factions.temple ?? 0) / 5))}%)
+                      </button>
+                      <button type="button" className={btn} onClick={() => setConfirmPurge("")}>
+                        No — let them be
+                      </button>
+                    </>
+                  ) : (
+                    <button type="button" className={btn} onClick={() => setConfirmPurge(g.npcId)}>
+                      Purge them — FOREVER ({Math.min(80, 55 + Math.floor((state.factions.temple ?? 0) / 5))}%)
+                    </button>
+                  )}
                 </div>
                 <p className="mt-2 text-xs leading-relaxed text-[var(--danger)]">
                   ⚠ Read this before you ever press that: a successful purge does NOT send a Ghost back down. It

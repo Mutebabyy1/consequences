@@ -45,6 +45,7 @@ judgeTrial,
 type PleaId,
 } from "./game/round5";
 import { CustomBuildEditor, buildReady, emptyBuild } from "./buildforge";
+import { SubNav } from "./round24panel";
 import {
 MP_ACHIEVEMENTS,
 rewardsText,
@@ -84,12 +85,23 @@ export interface MpPlayerState {
   wealth: number;
   health: number;
   gold: number;
+  goldStats?: {
+    earned: number;
+    spent: number;
+    baseline: number;
+    flowEarned?: number;
+    flowSpent?: number;
+  };
   relationships: Record<string, number>;
   skills: string[];
   skillPoints: number;
   inventory: Record<string, number>;
   heat: number;
   record: { day: number; text: string }[];
+  chronicle?: unknown[];
+  journal?: unknown[];
+  news?: unknown[];
+  flags?: string[];
   sentence: number;
   arrestPending: boolean;
   schemes: number;
@@ -615,55 +627,132 @@ function dropSeat(seat: Seat): void {
 }
 
 function parseWorld(json: string): MpWorldState {
-  const p = JSON.parse(json) as MpWorldState;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(json);
+  } catch {
+    console.error("[heal-mp] world-parse");
+    parsed = {};
+  }
+  const p = (parsed && typeof parsed === "object" && !Array.isArray(parsed)
+    ? parsed
+    : {}) as MpWorldState;
+  const arr = <T,>(v: T[] | undefined): T[] => (Array.isArray(v) ? v : []);
   return {
     ...p,
     factions: Object.assign(
       { guild: 45, watch: 50, docks: 55, ledger: 20, temple: 45 },
       p.factions,
     ),
-    dead: p.dead ?? [],
-    deaths: p.deaths ?? [],
-    wardenDeaths: p.wardenDeaths ?? [],
-    chronicle: p.chronicle ?? [],
+    dead: arr(p.dead),
+    deaths: arr(p.deaths),
+    wardenDeaths: arr(p.wardenDeaths),
+    chronicle: arr(p.chronicle),
     dayActions: p.dayActions ?? {},
-    votes: p.votes ?? [],
-    notes: p.notes ?? [],
+    votes: arr(p.votes),
+    notes: arr(p.notes),
     bonds: p.bonds ?? {},
     shelter: p.shelter ?? {},
     groupEvent: p.groupEvent ?? null,
     bell: p.bell ?? null,
     gathering: p.gathering ?? null,
     ended: p.ended ?? null,
-    trades: p.trades ?? [],
-    chat: p.chat ?? [],
-    duels: p.duels ?? [],
+    trades: arr(p.trades),
+    chat: arr(p.chat),
+    duels: arr(p.duels),
     war: p.war ?? null,
     control: p.control ?? {},
     rules: p.rules,
     treasury: typeof p.treasury === "number" ? p.treasury : 0,
-    treasuryLog: p.treasuryLog ?? [],
-    officers: p.officers ?? [],
+    treasuryLog: arr(p.treasuryLog),
+    officers: arr(p.officers),
     titles: p.titles ?? {},
-    shops: p.shops ?? [],
+    shops: arr(p.shops),
     visibility: p.visibility === "open" ? "open" : "code",
     strictness:
       p.strictness === "relaxed" || p.strictness === "strict"
         ? p.strictness
         : "standard",
-    muted: p.muted ?? [],
-    bannedNames: p.bannedNames ?? [],
-    reports: p.reports ?? [],
-    feedback: p.feedback ?? [],
+    muted: arr(p.muted),
+    bannedNames: arr(p.bannedNames),
+    reports: arr(p.reports),
+    feedback: arr(p.feedback),
     frames31: Array.isArray(p.frames31) ? p.frames31 : [],
     jailed31: p.jailed31 && typeof p.jailed31 === "object" ? p.jailed31 : {},
   };
 }
 
+export function recordMpGoldFlow(state: MpPlayerState, delta: number): MpPlayerState {
+  const amount = Math.floor(Math.abs(delta));
+  if (!amount) return state;
+  const stats = state.goldStats ?? { earned: 0, spent: 0, baseline: state.gold };
+  return {
+    ...state,
+    goldStats: {
+      ...stats,
+      ...(delta > 0
+        ? { flowEarned: (stats.flowEarned ?? 0) + amount }
+        : { flowSpent: (stats.flowSpent ?? 0) + amount }),
+    },
+  };
+}
+
 function parsePlayer(json: string): MpPlayerState {
-  const p = JSON.parse(json) as MpPlayerState;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(json);
+  } catch {
+    console.error("[heal-mp] seat-parse");
+    parsed = {};
+  }
+  const p = (parsed && typeof parsed === "object" && !Array.isArray(parsed)
+    ? parsed
+    : {}) as MpPlayerState;
+  const num = (v: unknown, d: number, lo: number, hi: number) =>
+    typeof v === "number" && Number.isFinite(v) ? Math.min(hi, Math.max(lo, v)) : d;
   return {
     ...p,
+    wardenName: typeof p.wardenName === "string" ? p.wardenName : "",
+    reputation: num(p.reputation, 50, 0, 100),
+    karma: num(p.karma, 0, -100, 100),
+    power: num(p.power, 20, 0, 100),
+    wealth: num(p.wealth, 30, 0, 100),
+    health: num(p.health, 100, 1, 100),
+    gold: Math.floor(num(p.gold, 0, 0, 1_000_000)),
+    goldStats:
+      p.goldStats && typeof p.goldStats === "object"
+        ? {
+            earned: Math.floor(num(p.goldStats.earned, 0, 0, 100_000_000)),
+            spent: Math.floor(num(p.goldStats.spent, 0, 0, 100_000_000)),
+            baseline: Math.floor(num(p.goldStats.baseline, Math.floor(num(p.gold, 0, 0, 1_000_000)), -100_000_000, 100_000_000)),
+            ...(typeof p.goldStats.flowEarned === "number" && p.goldStats.flowEarned > 0
+              ? { flowEarned: Math.min(5_000, Math.floor(p.goldStats.flowEarned)) }
+              : {}),
+            ...(typeof p.goldStats.flowSpent === "number" && p.goldStats.flowSpent > 0
+              ? { flowSpent: Math.min(5_000, Math.floor(p.goldStats.flowSpent)) }
+              : {}),
+          }
+        : {
+            earned: 0,
+            spent: 0,
+            baseline: Math.floor(num(p.gold, 0, 0, 1_000_000)),
+          },
+    heat: num(p.heat, 0, 0, 100),
+    relationships:
+      p.relationships && typeof p.relationships === "object" && !Array.isArray(p.relationships)
+        ? p.relationships
+        : {},
+    inventory:
+      p.inventory && typeof p.inventory === "object" && !Array.isArray(p.inventory)
+        ? p.inventory
+        : {},
+    record: Array.isArray(p.record) ? p.record.slice(-60) : [],
+    chronicle: Array.isArray(p.chronicle) ? p.chronicle.slice(-300) : [],
+    journal: Array.isArray(p.journal) ? p.journal.slice(-40) : [],
+    news: Array.isArray(p.news) ? p.news.slice(-40) : [],
+    flags: Array.isArray(p.flags) ? p.flags.filter((f) => typeof f === "string").slice(-1200) : [],
+    skills: Array.isArray(p.skills) ? p.skills.filter((f) => typeof f === "string").slice(0, 200) : [],
+    sentence: Math.floor(num(p.sentence, 0, 0, 9999)),
     bail: typeof p.bail === "number" ? p.bail : 0,
     bailDenied: p.bailDenied === true,
     onBail: p.onBail === true,
@@ -716,7 +805,7 @@ function parsePayload(payload: MpPayload): {
 
 const STARTING_RELATIONSHIPS: Record<string, number> = {
   mara: 5, isolde: 0, tomas: 10, sella: 0, pip: 0, bram: 0, odessa: 0,
-  kasper: 0, yara: 0, anselm: 5, nessa: 5, joren: 0, ines: 0, vex: -20,
+  kasper: 0, yara: 0, anselm: 5, nessa: 5, joren: 0, ines: 0, vex: -10,
   corin: -10, lace: 0,
 };
 
@@ -900,6 +989,7 @@ function WardenForge({
       state.pastId = past.id;
       applyFx(past.start);
     }
+    state.goldStats = { earned: 0, spent: 0, baseline: state.gold };
     setLocalError(null);
     onSubmit(state);
   };
@@ -2677,10 +2767,21 @@ function PlayView({
 }) {
   const queryClient = useQueryClient();
   const queryKey = ["mpworld", seat.worldId, seat.playerId] as const;
+  const lastPayloadRef = useRef<MpPayload | null>(null);
   const worldQuery = useQuery({
     queryKey,
-    queryFn: () =>
-      api.mpGetWorld({ worldId: seat.worldId, playerId: seat.playerId, token: seat.token }),
+    queryFn: async () => {
+      const known = lastPayloadRef.current;
+      const payload = await api.mpGetWorld({
+        worldId: seat.worldId,
+        playerId: seat.playerId,
+        token: seat.token,
+        ...(known?.version ? { knownVersion: known.version } : {}),
+      });
+      if (payload.unchanged && known && !known.unchanged) return known;
+      lastPayloadRef.current = payload;
+      return payload;
+    },
     refetchInterval: 6000,
   });
   const [error, setError] = useState<string | null>(null);
@@ -2690,6 +2791,15 @@ function PlayView({
   // shelves behind a sticky tab bar, exactly like the solo game's —
   // one shelf at a time, related things together, no mile of scroll.
   const [shelf, setShelf] = useState<"crew" | "warden" | "coin" | "talk" | "city" | "records">("crew");
+  // Version 38: sub-shelves inside each shelf, mirroring solo.
+  const [crewSub, setCrewSub] = useState<"votes" | "roster" | "baseclan">("votes");
+  const [wardenSub, setWardenSub] = useState<"main" | "honors" | "law">("main");
+  const [coinSub, setCoinSub] = useState<"treasury" | "market" | "eel">("treasury");
+  const [citySub, setCitySub] = useState<"board" | "war" | "standings">("board");
+  const [talkSub, setTalkSub] = useState<"chat" | "notes">("chat");
+  const [recordsSub, setRecordsSub] = useState<"chronicle" | "host" | "report">("chronicle");
+  const [chronShown, setChronShown] = useState(20);
+  const [wardenDeathsShown, setWardenDeathsShown] = useState(12);
   const [eelStake, setEelStake] = useState(10);
   // Round thirty-three: the shared board's bounty form.
   const [bountyTarget33, setBountyTarget33] = useState("");
@@ -2939,6 +3049,7 @@ function PlayView({
       });
     },
     onSuccess: (payload) => {
+      lastPayloadRef.current = payload;
       queryClient.setQueryData(queryKey, payload);
       setError(null);
     },
@@ -2947,6 +3058,10 @@ function PlayView({
   });
 
   const doAct = (parts: ActParts) => {
+    if (actMutation.isPending) {
+      setError("One deed at a time — the harbor is still writing the last one. Tap again in a breath.");
+      return;
+    }
     // Round thirty-two: an Iron Warden whose run has ended writes
     // no more deeds — the client refuses counted acts here, and the
     // server refuses them again on its own side of the door. Quiet
@@ -3513,7 +3628,14 @@ function PlayView({
         recordCount: me.record.length,
         relationships: CAST.map((c) => ({
           npc: c.id,
-          name: world.dead.includes(c.id) ? `${c.name} (DEAD)` : c.name,
+          name:
+            c.id === "cassian"
+              ? world.dead.includes(c.id)
+                ? "the quiet man (DEAD)"
+                : "the quiet man"
+              : world.dead.includes(c.id)
+                ? `${c.name} (DEAD)`
+                : c.name,
           value: me.relationships[c.id] ?? 0,
         })),
         factions: (Object.keys(FACTION_NAMES) as FactionId[]).map((f) => ({
@@ -3748,10 +3870,20 @@ function PlayView({
       ];
     }
     if (verdict.verdict === "acquitted") {
+      const paid = Math.min(next.gold, verdict.fine);
+      next.gold -= paid;
       next.heat = 15;
       next.bail = 0;
       next.bailDenied = false;
-      verdictLine = "acquitted — the book closed";
+      if (paid < verdict.fine) {
+        next.sentence = 1;
+        verdictLine = `acquitted on restitution of ${verdict.fine} gold (paid ${paid}) — the unpaid rest became a day in the Salt Cells`;
+      } else {
+        verdictLine =
+          verdict.fine > 0
+            ? `acquitted — restitution of ${verdict.fine} gold paid, the book closed`
+            : "acquitted — the book closed";
+      }
     } else if (verdict.verdict === "fined") {
       const paid = Math.min(next.gold, verdict.fine);
       next.gold -= paid;
@@ -4672,8 +4804,29 @@ function PlayView({
           ))}
         </nav>
 
+        <div className="mt-3">
+          {shelf === "crew" && (
+            <SubNav label="Crew sections" value={crewSub} onChange={(id) => setCrewSub(id as typeof crewSub)} tabs={[["votes", "🗳 Votes & board"], ["roster", "👥 Roster & bonds"], ["baseclan", "🏠 Base & clan"]]} />
+          )}
+          {shelf === "warden" && (
+            <SubNav label="My Warden sections" value={wardenSub} onChange={(id) => setWardenSub(id as typeof wardenSub)} tabs={[["main", "🛡 My Warden"], ["honors", "🏆 Honors"], ["law", "⚖ Law"]]} />
+          )}
+          {shelf === "coin" && (
+            <SubNav label="Coin sections" value={coinSub} onChange={(id) => setCoinSub(id as typeof coinSub)} tabs={[["treasury", "🏦 Treasury"], ["market", "🛒 Market & trade"], ["eel", "🎲 Eel & challenges"]]} />
+          )}
+          {shelf === "city" && (
+            <SubNav label="Shared city sections" value={citySub} onChange={(id) => setCitySub(id as typeof citySub)} tabs={[["board", "📌 Board & bounty"], ["war", "⚔ War & turf"], ["standings", "🏙 Standings"]]} />
+          )}
+          {shelf === "talk" && (
+            <SubNav label="Talk sections" value={talkSub} onChange={(id) => setTalkSub(id as typeof talkSub)} tabs={[["chat", "💬 Chat"], ["notes", "🗒 Notes"]]} />
+          )}
+          {shelf === "records" && (
+            <SubNav label="Records sections" value={recordsSub} onChange={(id) => setRecordsSub(id as typeof recordsSub)} tabs={[["chronicle", "📖 Chronicle"], ["host", "🔑 Host keys"], ["report", "✉ Report"]]} />
+          )}
+        </div>
+
         {/* Votes */}
-        {shelf === "crew" && !world.ended && (
+        {shelf === "crew" && crewSub === "votes" && !world.ended && (
           <section className="mt-6 rounded-xl border border-[var(--border)] bg-[var(--surface)] p-4" aria-label="Questions before the crew">
             <h2 className="font-display text-sm font-bold tracking-widest uppercase">
               Questions before {world.groupName || "the crew"}
@@ -4842,7 +4995,7 @@ function PlayView({
           </section>
         )}
 
-        {shelf === "crew" && (
+        {shelf === "crew" && crewSub === "roster" && (
         <><section className="mt-6 rounded-xl border border-[var(--border)] bg-[var(--surface)] p-4" aria-label="The roster">
 
           <h2 className="font-display text-sm font-bold tracking-widest uppercase">
@@ -5264,7 +5417,7 @@ function PlayView({
         )}
 
         {/* Your base — wards (round twelve) */}
-        {shelf === "warden" && !world.ended && (
+        {shelf === "crew" && crewSub === "baseclan" && !world.ended && (
           <section className="mt-4 rounded-xl border border-[var(--border)] bg-[var(--surface)] p-4" aria-label="Your base and its ward">
             <h2 className="font-display text-sm font-bold tracking-widest uppercase">
               Your base — {""}
@@ -5342,7 +5495,7 @@ function PlayView({
 
         {/* Round thirty-two: hunger & hearth on the Warden shelf —
             the Warden's own body and company, in the shared world. */}
-        {shelf === "warden" && !world.ended && (
+        {shelf === "warden" && wardenSub === "main" && !world.ended && (
           <MpHearthSection me={me} world={world} busy={busy} locked={locked} doAct={doAct} />
         )}
 
@@ -5373,7 +5526,7 @@ function PlayView({
 
         {/* Round thirty-three: the shared Harbor Board — one board
             for the whole crew, settled by the server. */}
-        {shelf === "city" && !world.ended && world.board33 && (
+        {shelf === "city" && citySub === "board" && !world.ended && world.board33 && (
           <section className="mt-4 rounded-xl border border-[var(--border)] bg-[var(--surface)] p-4" aria-label="The shared Harbor Board">
             <h2 className="font-display text-sm font-bold tracking-widest uppercase">
               📌 The Harbor Board — shared by the crew
@@ -5463,7 +5616,7 @@ function PlayView({
         )}
 
         {/* War */}
-        {shelf === "city" && (
+        {shelf === "city" && citySub === "war" && (
         <><section className="mt-4 rounded-xl border border-[var(--border)] bg-[var(--surface)] p-4" aria-label="Crew war">
 
           <h2 className="font-display text-sm font-bold tracking-widest uppercase">
@@ -5529,7 +5682,7 @@ function PlayView({
         )}
 
         {/* The shared Gilded Eel — tables and the crew's book */}
-        {shelf === "coin" && !world.ended && (
+        {shelf === "coin" && coinSub === "eel" && !world.ended && (
           <section className="mt-4 rounded-xl border border-[var(--border)] bg-[var(--surface)] p-4" aria-label="The shared Gilded Eel">
             <h2 className="font-display text-sm font-bold tracking-widest uppercase">
               🎰 The Gilded Eel — the crew's tables & book
@@ -5598,7 +5751,7 @@ function PlayView({
         )}
 
         {/* Trade board */}
-        {shelf === "coin" && !world.ended && (
+        {shelf === "coin" && coinSub === "market" && !world.ended && (
           <section className="mt-4 rounded-xl border border-[var(--border)] bg-[var(--surface)] p-4" aria-label="The trade board">
             <h2 className="font-display text-sm font-bold tracking-widest uppercase">
               ⚖ The trade board — Wardens & the crew
@@ -5870,7 +6023,7 @@ function PlayView({
         )}
 
         {/* Crew treasury (round fourteen) */}
-        {shelf === "coin" && !world.ended && (
+        {shelf === "coin" && coinSub === "treasury" && !world.ended && (
           <section className="mt-4 rounded-xl border border-[var(--border)] bg-[var(--surface)] p-4" aria-label="The crew treasury">
             <h2 className="font-display text-sm font-bold tracking-widest uppercase">
               🏦 The crew treasury — {world.treasury ?? 0} gold in the chest
@@ -5942,7 +6095,7 @@ function PlayView({
         )}
 
         {/* Player shops (round fourteen) */}
-        {shelf === "coin" && !world.ended && (
+        {shelf === "coin" && coinSub === "market" && !world.ended && (
           <section className="mt-4 rounded-xl border border-[var(--border)] bg-[var(--surface)] p-4" aria-label="Player-run shops">
             <h2 className="font-display text-sm font-bold tracking-widest uppercase">
               🏪 The Wardens' market — player-run stalls
@@ -6047,7 +6200,7 @@ function PlayView({
         )}
 
         {/* Chat */}
-        {shelf === "talk" && !world.ended && (
+        {shelf === "talk" && talkSub === "chat" && !world.ended && (
           <section className="mt-4 rounded-xl border border-[var(--border)] bg-[var(--surface)] p-4" aria-label="World chat">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <h2 className="font-display text-sm font-bold tracking-widest uppercase">
@@ -6182,7 +6335,7 @@ function PlayView({
         )}
 
         {/* My clan */}
-        {shelf === "warden" && !world.ended && (
+        {shelf === "crew" && crewSub === "baseclan" && !world.ended && (
           <section className="mt-4 rounded-xl border border-[var(--border)] bg-[var(--surface)] p-4" aria-label="My clan">
             <h2 className="font-display text-sm font-bold tracking-widest uppercase">
               ⚑ My clan — the harbor's own, sworn to me
@@ -6193,7 +6346,7 @@ function PlayView({
               signing gift. Clan is depth — for war, for bail, for the
               chronicle's arithmetic of who stands with you.
               {me.clan.length > 0
-                ? ` Sworn: ${me.clan.map((id) => CAST.find((c) => c.id === id)?.name ?? id).join(", ")}.`
+                ? ` Sworn: ${me.clan.map((id) => (id === "cassian" ? "the quiet man" : (CAST.find((c) => c.id === id)?.name ?? id))).join(", ")}.`
                 : ""}
             </p>
             <ul className="mt-2 space-y-1.5">
@@ -6202,6 +6355,7 @@ function PlayView({
                   !me.clan.includes(c.id) &&
                   !world.dead.includes(c.id) &&
                   c.id !== "vex" &&
+                  c.id !== "cassian" &&
                   (me.relationships[c.id] ?? 0) >= 15,
               ).map((c) => {
                 const rel = me.relationships[c.id] ?? 0;
@@ -6246,7 +6400,7 @@ function PlayView({
         )}
 
         {/* My Warden */}
-        {shelf === "warden" && (
+        {shelf === "warden" && wardenSub === "main" && (
         <><section className="mt-4 rounded-xl border border-[var(--border)] bg-[var(--surface)] p-4" aria-label="My Warden">
 
           <h2 className="font-display text-sm font-bold tracking-widest uppercase">
@@ -6280,6 +6434,7 @@ function PlayView({
           </div>
           <p className="mt-3 text-sm">
             <strong>{me.gold} gold</strong> in hand · {me.decisions} moves made ·{" "}
+            lifetime coin: {me.goldStats?.earned ?? 0} earned · {me.goldStats?.spent ?? 0} spent ·{" "}
             {Object.keys(me.inventory).length === 0
               ? "pack empty"
               : Object.entries(me.inventory).map(([id, q]) => `${itemById(id)?.name ?? id} × ${q}`).join(" · ")}
@@ -6411,7 +6566,10 @@ function PlayView({
                         disabled={busy || locked || me.gold < price || (item.gear === true && owned > 0)}
                         onClick={() =>
                           doAct({
-                            me: { ...me, gold: me.gold - price, inventory: { ...me.inventory, [item.id]: owned + 1 } },
+                            me: recordMpGoldFlow(
+                              { ...me, gold: me.gold - price, inventory: { ...me.inventory, [item.id]: owned + 1 } },
+                              -price,
+                            ),
                             countAction: false,
                           })
                         }
@@ -6427,8 +6585,12 @@ function PlayView({
                             const inv = { ...me.inventory };
                             if (owned - 1 <= 0) delete inv[item.id];
                             else inv[item.id] = owned - 1;
+                            const sellPrice = Math.max(1, Math.round(item.price * 0.6));
                             doAct({
-                              me: { ...me, gold: me.gold + Math.max(1, Math.round(item.price * 0.6)), inventory: inv },
+                              me: recordMpGoldFlow(
+                                { ...me, gold: me.gold + sellPrice, inventory: inv },
+                                sellPrice,
+                              ),
                               countAction: false,
                             });
                           }}
@@ -6480,7 +6642,7 @@ function PlayView({
             </div>
           )}
           <div className="mt-4 border-t border-[var(--border)] pt-3">
-            <p className={labelCls}>What the twenty-four think of you</p>
+            <p className={labelCls}>What the {CAST.length} think of you</p>
             <ul className="mt-2 grid gap-x-4 gap-y-1.5 sm:grid-cols-2">
               {CAST.map((c) => {
                 const v = me.relationships[c.id] ?? 0;
@@ -6488,7 +6650,7 @@ function PlayView({
                 return (
                   <li key={c.id} className="flex items-baseline justify-between gap-2 text-[13px]">
                     <span className={dead ? "text-[var(--dim)] line-through" : ""}>
-                      {c.name}
+                      {c.id === "cassian" ? "the quiet man" : c.name}
                       {dead ? " †" : ""}
                     </span>
                     <span className="text-[var(--dim)]">
@@ -6504,7 +6666,7 @@ function PlayView({
         )}
 
         {/* Honors — this world's achievements & rewards (round nine) */}
-        {shelf === "warden" && (
+        {shelf === "warden" && wardenSub === "honors" && (
         <><section className="mt-4 rounded-xl border border-[var(--border)] bg-[var(--surface)] p-4" aria-label="Honors in this world">
 
           <h2 className="font-display text-sm font-bold tracking-widest uppercase">
@@ -6575,7 +6737,7 @@ function PlayView({
         )}
 
         {/* The shared city */}
-        {shelf === "city" && (
+        {shelf === "city" && citySub === "standings" && (
         <><section className="mt-4 rounded-xl border border-[var(--border)] bg-[var(--surface)] p-4" aria-label="The shared city">
 
           <h2 className="font-display text-sm font-bold tracking-widest uppercase">
@@ -6603,11 +6765,20 @@ function PlayView({
               <p className="text-[13px] leading-relaxed text-[var(--dim)]">
                 <strong className="text-[var(--text)]">Wardens on the roll — their seats did not stay empty:</strong>
               </p>
-              {(world.wardenDeaths ?? []).map((d) => (
+              {(world.wardenDeaths ?? []).slice(0, wardenDeathsShown).map((d) => (
                 <p key={`${d.name}-${d.day}`} className="mt-1 text-[13px] leading-relaxed text-[var(--dim)]">
                   <strong className="text-[var(--text)]">{d.name}</strong> — died day {d.day}. {d.cause} The seat is held now by <strong className="text-[var(--text)]">{d.child}</strong>, the dead Warden's child — known to every Warden here as exactly that, and judged on their own deeds.
                 </p>
               ))}
+              {(world.wardenDeaths ?? []).length > wardenDeathsShown && (
+                <button
+                  type="button"
+                  onClick={() => setWardenDeathsShown((n) => n + 12)}
+                  className="font-display mt-2 min-h-9 rounded-lg border border-[var(--border)] px-3 py-1.5 text-[10px] font-semibold tracking-widest uppercase"
+                >
+                  Show more of the roll
+                </button>
+              )}
             </div>
           )}
           <div className="mt-3 border-t border-[var(--border)] pt-2">
@@ -6644,7 +6815,7 @@ function PlayView({
         )}
 
         {/* Notes at the base */}
-        {shelf === "talk" && (
+        {shelf === "talk" && talkSub === "notes" && (
         <><section className="mt-4 rounded-xl border border-[var(--border)] bg-[var(--surface)] p-4" aria-label="Notes at the shared base">
 
           <h2 className="font-display text-sm font-bold tracking-widest uppercase">
@@ -6694,7 +6865,7 @@ function PlayView({
         )}
 
         {/* Chronicle */}
-        {shelf === "records" && (
+        {shelf === "records" && recordsSub === "chronicle" && (
         <><section className="mt-4 rounded-xl border border-[var(--border)] bg-[var(--surface)] p-4" aria-label="The shared chronicle">
 
           <h2 className="font-display text-sm font-bold tracking-widest uppercase">
@@ -6758,7 +6929,7 @@ function PlayView({
                   if (chronFilter === "vote") return c.kind === "vote" || c.kind === "vote_result";
                   return ["treasury", "shop", "trade", "group", "war"].includes(c.kind);
                 })
-                .slice(0, 40)
+                .slice(0, chronShown)
                 .map((c, i) => (
                   <li key={i} className="text-sm leading-relaxed">
                     <span className="font-display mr-2 text-[10px] font-bold tracking-widest text-[var(--accent)] uppercase">
@@ -6769,12 +6940,17 @@ function PlayView({
                 ))}
             </ol>
           )}
+          {world.chronicle.length > chronShown && (
+            <button type="button" onClick={() => setChronShown((n) => n + 20)} className="font-display mt-3 min-h-10 rounded-lg border border-[var(--border)] px-4 py-2 text-[11px] font-semibold tracking-widest uppercase">
+              Show more of the chronicle
+            </button>
+          )}
         </section>
         </>
         )}
 
         {/* Law & the court */}
-        {shelf === "city" && (
+        {shelf === "warden" && wardenSub === "law" && (
         <><section className="mt-4 rounded-xl border border-[var(--border)] bg-[var(--surface)] p-4" aria-label="The law of Vesskar">
 
           <h2 className="font-display text-sm font-bold tracking-widest uppercase">
@@ -6809,7 +6985,7 @@ function PlayView({
         )}
 
         {/* Tell the dev (round twenty-six) */}
-        {shelf === "records" && !data.closed && (
+        {shelf === "records" && recordsSub === "report" && !data.closed && (
           <section className="mt-4 rounded-xl border border-[var(--border)] bg-[var(--surface)] p-4" aria-label="Report a bug or tell the dev">
             <h2 className="font-display text-sm font-bold tracking-widest uppercase">
               ✉️ Report a bug / tell the dev
@@ -6858,7 +7034,7 @@ function PlayView({
         )}
 
         {/* Host keys */}
-        {shelf === "records" && isHost && seat.hostToken && !data.closed && (
+        {shelf === "records" && recordsSub === "host" && isHost && seat.hostToken && !data.closed && (
           <section className="mt-4 rounded-xl border-2 border-[var(--accent)] bg-[var(--surface)] p-4" aria-label="Host controls">
             <h2 className="font-display text-sm font-bold tracking-widest uppercase">
               The host's keys — every use is written into the chronicle
@@ -6871,7 +7047,7 @@ function PlayView({
                     aria-label="Crew name"
                     {...FIELDS.resolveMpFreeform.groupName}
                     value={groupNameDraft ?? world.groupName}
-                    onChange={(e) => setGroupNameDraft(e.target.value.slice(0, 40))}
+                    onChange={(e) => setGroupNameDraft(e.target.value.slice(0, chronShown))}
                     placeholder="e.g. The Bell Street Irregulars"
                     className={inputCls}
                   />
@@ -7135,6 +7311,7 @@ export function MultiplayerMode({ onBack }: { onBack: () => void }) {
   const [activeSeat, setActiveSeat] = useState<Seat | null>(null);
   const [seats, setSeats] = useState<Seat[]>(() => loadSeats());
   const [mode, setMode] = useState<"lobby" | "create" | "join" | "import">("lobby");
+  const [lobbyShown, setLobbyShown] = useState(10);
   const [worldName, setWorldName] = useState("");
   const [groupName, setGroupName] = useState("");
   const [worldSeed, setWorldSeed] = useState("");
@@ -7400,7 +7577,7 @@ export function MultiplayerMode({ onBack }: { onBack: () => void }) {
             table screens its chat, and every host holds the keys.
           </p>
           <ul className="mt-3 space-y-2">
-            {openWorlds.map((w) => (
+            {openWorlds.slice(0, lobbyShown).map((w) => (
               <li
                 key={w.worldId}
                 className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[var(--border)] bg-[var(--surface)] px-4 py-3"
@@ -7424,6 +7601,11 @@ export function MultiplayerMode({ onBack }: { onBack: () => void }) {
               </li>
             ))}
           </ul>
+          {openWorlds.length > lobbyShown && (
+            <button type="button" onClick={() => setLobbyShown((n) => n + 10)} className="font-display mt-3 min-h-10 rounded-lg border border-[var(--border)] px-4 py-2 text-[11px] font-semibold tracking-widest uppercase">
+              Show more open tables ({openWorlds.length - lobbyShown} more)
+            </button>
+          )}
         </section>
       )}
 

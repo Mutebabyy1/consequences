@@ -1,9 +1,41 @@
 import { spaceQueryClient } from "@hatch/space-sdk/client";
 import { QueryClientProvider } from "@tanstack/react-query";
-import { StrictMode } from "react";
+import { Component, StrictMode, type ReactNode } from "react";
 import { createRoot } from "react-dom/client";
 import { App } from "./App";
 import "./theme.css";
+
+
+/** Last-resort boundary: a render fault shows a plain road back
+ *  instead of a blank page. The save on the server is untouched. */
+class HarborBoundary extends Component<
+  { children: ReactNode },
+  { failed: boolean }
+> {
+  override state = { failed: false };
+  static getDerivedStateFromError() {
+    return { failed: true };
+  }
+  override componentDidCatch() {
+    console.error("[heal] render-boundary");
+  }
+  override render() {
+    if (!this.state.failed) return this.props.children;
+    return (
+      <div style={{ padding: "2rem 1rem", textAlign: "center", fontFamily: "Georgia, serif" }}>
+        <p>The harbor stumbled over its own feet.</p>
+        <p>Your ledger is safe on the server — nothing was written.</p>
+        <button
+          type="button"
+          onClick={() => this.setState({ failed: false })}
+          style={{ marginTop: "1rem", padding: "0.6rem 1.2rem", minHeight: "2.75rem" }}
+        >
+          Step back into Vesskar
+        </button>
+      </div>
+    );
+  }
+}
 
 const rootEl = document.querySelector<HTMLElement>("[data-generated-space-root]");
 if (!rootEl) {
@@ -21,7 +53,9 @@ createRoot(rootEl).render(
   <StrictMode>
     <QueryClientProvider client={spaceQueryClient}>
       <div className="hatch-space-root" data-hatch-space-root>
-        <App />
+        <HarborBoundary>
+          <App />
+        </HarborBoundary>
       </div>
     </QueryClientProvider>
   </StrictMode>,

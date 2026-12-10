@@ -8,7 +8,7 @@
 // functions in game/round33.ts through the standard act() door.
 
 import { useMemo, useState } from "react";
-import { CAST, type GameState, type NpcId } from "./game/types";
+import { CAST, publicName, type GameState, type NpcId } from "./game/types";
 import { DISTRICTS } from "./game/systems";
 import { MERCHANTS, merchantPresent } from "./game/round6";
 import {
@@ -38,7 +38,6 @@ import {
   fightBout,
   ghostHaunt,
   ghostHuntKiller,
-  gigChanceFor,
   huntBounty,
   markLetterRead,
   markThreadRead,
@@ -125,7 +124,7 @@ export function Round33Panels({
   return (
     <div className="flex flex-col gap-4">
       {/* ——— The tide, the calendar, and what waits ——— */}
-      <Panel title="The Tide Bell & the Calendar" when={inSection("tide")}>
+      <Panel title="The Tide Bell & the calendar" when={inSection("tide")}>
         <p className="text-sm">
           The tide stands at <strong>{tide.name}</strong> ({tide.text}). The Drowned Quarter:{" "}
           <strong>{access.open ? "its streets are open" : access.reason}</strong>.
@@ -165,19 +164,19 @@ export function Round33Panels({
       )}
 
       {/* ——— The Harbor Board: gigs and bounties ——— */}
-      <Panel title="The Harbor Board — Contracts" when={inSection("boards")}>
+      <Panel title="The Harbor Board — contracts" when={inSection("boards")}>
         <p className="text-sm text-[var(--dim)]">
           Cato Brand keeps the board. Pay is honest, deadlines are in days, and the odds printed are the odds rolled. Posters remember: the board keeps a standing for every name that posts here (yours included — betrayal is chalked where everyone can read it).
         </p>
         {takenGig && (
           <div className="mt-2 rounded-lg border border-[var(--accent)] p-3">
-            <p className="text-sm"><strong>In hand: {takenGig.title}</strong> — {takenGig.pay} gold from {takenGig.posterName}, due day {takenGig.deadlineDay}, worked in {DISTRICTS.find((d) => d.id === takenGig.district)?.name ?? takenGig.district}. Success stands at {gigChanceFor(s, takenGig.kind, takenGig.district)}%.</p>
+            <p className="text-sm"><strong>In hand: {takenGig.title}</strong> — {takenGig.pay} gold from {takenGig.posterName}, due day {takenGig.deadlineDay}, worked in {DISTRICTS.find((d) => d.id === takenGig.district)?.name ?? takenGig.district}. Success stands at {takenGig.chance}% — the odds printed when the paper was posted, and the odds rolled.</p>
             <div className="mt-2 flex flex-wrap gap-2">
               <button type="button" className={btnAccent} disabled={s.district !== takenGig.district} onClick={() => act(workGig(s, takenGig.id, rng))}>
-                Work it here ({gigChanceFor(s, takenGig.kind, takenGig.district)}%)
+                Work it here ({takenGig.chance}%)
               </button>
               <button type="button" className={btnDanger} onClick={() => act(betrayGig(s, takenGig.id))}>
-                Betray it — fence the goods at 160%
+                Betray it — fence the goods at 75%
               </button>
             </div>
             {s.district !== takenGig.district && <p className="mt-1 text-sm text-[var(--dim)]">Travel to the contract's district to work it.</p>}
@@ -186,7 +185,7 @@ export function Round33Panels({
         <div className="mt-2 flex flex-col gap-2">
           {r.gigs.filter((g) => g.status === "open").map((g) => (
             <div key={g.id} className="rounded-lg border border-[var(--border)] p-3">
-              <p className="text-sm"><strong>{g.title}</strong> — {g.pay} gold · {g.posterName} · {DISTRICTS.find((d) => d.id === g.district)?.name ?? g.district} · due day {g.deadlineDay} · success {gigChanceFor(s, g.kind, g.district)}%</p>
+              <p className="text-sm"><strong>{g.title}</strong> — {g.pay} gold · {g.posterName} · {DISTRICTS.find((d) => d.id === g.district)?.name ?? g.district} · due day {g.deadlineDay} · success {g.chance}%</p>
               <button type="button" className={btn} disabled={!!takenGig} onClick={() => act(takeGig(s, g.id))}>
                 {takenGig ? "One contract in hand at a time" : "Take the contract"}
               </button>
@@ -198,7 +197,7 @@ export function Round33Panels({
         </div>
       </Panel>
 
-      <Panel title="The Bounty Board" when={inSection("boards")}>
+      <Panel title="The bounty board" when={inSection("boards")}>
         <p className="text-sm text-[var(--dim)]">
           Prices on heads, posted by houses, factions, and the board itself. Alive pays the bonus where stated. Some prices are frames wearing a bounty's coat — investigate before you hunt, if your conscience keeps office hours.
         </p>
@@ -291,7 +290,7 @@ export function Round33Panels({
 
       {/* ——— The rumor mill (C3) ——— */}
       {!hideRumors && (
-      <Panel title="The Rumor Mill">
+      <Panel title="The rumor mill">
         {r.rumors.length === 0 && <p className="text-sm text-[var(--dim)]">The mill is quiet. It will not stay quiet; it is a mill.</p>}
         <div className="flex flex-col gap-1.5">
           {[...r.rumors].slice(-8).reverse().map((rum) => (
@@ -324,7 +323,7 @@ export function Round33Panels({
       </Panel>
 
       {/* ——— The night sales (C8) ——— */}
-      <Panel title="The Gilded Hammer — Night Sales" when={inSection("arena")}>
+      <Panel title="The Gilded Hammer — night sales" when={inSection("arena")}>
         {r.lots.length === 0 && <p className="text-sm text-[var(--dim)]">No sale stands tonight. Sef Auric's hammer falls every seventh night from day 6 — the Gazette announces it, and the informants sell the lots' secrets before the room fills.</p>}
         {r.lots.length > 0 && (
           <div className="flex flex-col gap-2">
@@ -358,10 +357,13 @@ const WARDEN_CAP_NOTE = "three messages per person per day, and no more — the 
 export function Round33PanelsB({
   state,
   act,
+  section,
 }: {
   state: GameState;
   act: (r: R33Result) => void;
+  section?: string;
 }) {
+  const inSection = (g: string) => !section || section === g;
   const s = state;
   const r = s.r33;
   const [stashAmt, setStashAmt] = useState<Record<string, string>>({});
@@ -395,7 +397,7 @@ export function Round33PanelsB({
   return (
     <div className="flex flex-col gap-4">
       {/* ——— Informants (C9) ——— */}
-      <Panel title="The Informants">
+      <Panel title="The informants" when={inSection("informants")}>
         <p className="text-sm text-[var(--dim)]">
           Paid ears in five districts. A tip is fresh four times in five — the fifth, it is stale, and the fee is kept either way; the odds are printed because the network's honor is its only capital. No informant sells what the harbor's deepest secret is. That shelf is empty, and it stays empty.
         </p>
@@ -416,7 +418,7 @@ export function Round33PanelsB({
       </Panel>
 
       {/* ——— Safehouses (C10) ——— */}
-      <Panel title="Safehouses">
+      <Panel title="Safehouses" when={inSection("informants")}>
         <p className="text-sm text-[var(--dim)]">
           A rented roof cools wanted heat by 4 a day and keeps coin where events cannot reach it. Heat shelters exposure: the hotter you run, the faster the roof is noticed — and a noticed roof gets raided, with the stash impounded.
         </p>
@@ -442,7 +444,7 @@ export function Round33PanelsB({
       </Panel>
 
       {/* ——— Mentorship (C11) ——— */}
-      <Panel title="Mentorship">
+      <Panel title="Mentorship" when={inSection("mentor")}>
         {r.mentor.npcId ? (
           <div>
             <p className="text-sm">
@@ -480,7 +482,7 @@ export function Round33PanelsB({
       </Panel>
 
       {/* ——— The Ferryman's ladder (B3) ——— */}
-      <Panel title="The Ferryman's Ladder">
+      <Panel title="The Ferryman's ladder" when={inSection("ferry")}>
         <p className="text-sm">
           Rank: <strong>{rank.name}</strong> · {r.ferry.crossings} crossings worked · {r.ferry.earned} gold earned on the water{r.ferry.smuggled > 0 ? ` · ${r.ferry.smuggled} unmanifested cargoes carried, a fact the river keeps` : ""}. A licensed Ferryman (rank 2) crosses to the Drowned Quarter at any water — the boat is the road.
         </p>
@@ -492,7 +494,7 @@ export function Round33PanelsB({
       </Panel>
 
       {/* ——— The will (C5) ——— */}
-      <Panel title="The Will, at the Registry">
+      <Panel title="The will, at the Registry" when={inSection("mentor")}>
         {r.will?.contested ? (
           <div>
             <p className="text-sm"><strong>Your will is contested</strong> by {r.will.claimant}. The heir named is {r.will.heirId ? npcName(r.will.heirId) : "the Registry"}, with {r.will.goldPct}% of your gold bequeathed. Defend it before a bench — reputation and the Registry's regard ride on the roll — or settle the claim for 25 gold.</p>
@@ -508,7 +510,7 @@ export function Round33PanelsB({
               <label className="text-sm">Heir
                 <select className={inputCls} value={willHeir} onChange={(e) => setWillHeir(e.target.value)} aria-label="Will heir">
                   <option value="">The Registry, for the unclaimed</option>
-                  {CAST.filter((c) => !s.dead.includes(c.id)).map((c) => <option key={c.id} value={c.id}>{c.name}</option>)}
+                  {CAST.filter((c) => !s.dead.includes(c.id)).map((c) => <option key={c.id} value={c.id}>{publicName(s, c.id)}</option>)}
                 </select>
               </label>
               <label className="text-sm">Gold bequeathed (%)
@@ -527,7 +529,7 @@ export function Round33PanelsB({
       </Panel>
 
       {/* ——— The five new faces and their arcs (A6) ——— */}
-      <Panel title="Faces of the Wide Harbor">
+      <Panel title="Faces of the wide harbor" when={inSection("faces")}>
         <div className="flex flex-col gap-3">
           {(["mirela", "cato", "nadia", "sef", "runa"] as NpcId[]).map((id) => {
             const person = CAST.find((c) => c.id === id)!;
@@ -556,7 +558,7 @@ export function Round33PanelsB({
       </Panel>
 
       {/* ——— The merchants' chains (C12) ——— */}
-      <Panel title="The Strangers' Deepening Bargains">
+      <Panel title="The strangers' deepening bargains" when={inSection("faces")}>
         <div className="flex flex-col gap-2">
           {MERCHANTS.map((m) => {
             const chain = MERCHANT_CHAINS[m.id];
@@ -580,7 +582,7 @@ export function Round33PanelsB({
       </Panel>
 
       {/* ——— The Undertide: the living roads down (A2) ——— */}
-      <Panel title="The Undertide — the Living Roads Down">
+      <Panel title="The Undertide — the living roads down" when={inSection("undertide")}>
         <p className="text-sm">
           Under the harbor lies its drowned mirror: the same districts under black water, the same souls, an economy of torment that does not sleep and does not soften. The dead arrive there on the road every death travels. The living may look upon its shore exactly two ways, and both are printed here in full before any commitment.
         </p>
@@ -596,7 +598,7 @@ export function Round33PanelsB({
           <div className="mt-2 flex gap-2">
             <select className={inputCls} value={sacrificeId} onChange={(e) => setSacrificeId(e.target.value)} aria-label="Member to sacrifice">
               <option value="">Choose a member…</option>
-              {sacrificeCandidates.map((c) => <option key={c.id} value={c.id}>{c.name} (regard {s.relationships[c.id] ?? 0})</option>)}
+              {sacrificeCandidates.map((c) => <option key={c.id} value={c.id}>{publicName(s, c.id)} (regard {s.relationships[c.id] ?? 0})</option>)}
             </select>
             <button type="button" className={btnDanger} disabled={!sacrificeId} onClick={() => act(sacrificeForPassage(s, sacrificeId))}>Give them to the tide</button>
           </div>
@@ -613,12 +615,12 @@ export function Round33PanelsB({
 
       {/* ——— A Ghost's own tools (A2d) ——— */}
       {r.hell.ghost && (
-        <Panel title="The Ghost's Tools">
+        <Panel title="The Ghost's tools" when={inSection("undertide")}>
           <p className="text-sm">You are dead, and returned, and titled for it. Hauntings laid: {r.hell.haunts}.{r.hell.revengeTarget ? ` Your killer: ${npcName(r.hell.revengeTarget)}, whose dread of you stands at ${killerDread}. The hunt stands at ${ghostPct}% — dread-built, capped at 75%: a threat, walked patiently, never a certainty.` : " You returned for the life, not the debt — no killer stands named in your return."}</p>
           <div className="mt-2 flex flex-wrap gap-2">
             <select className={inputCls} value={hauntId} onChange={(e) => setHauntId(e.target.value)} aria-label="Soul to haunt">
               <option value="">Choose a soul to haunt…</option>
-              {CAST.filter((c) => !s.dead.includes(c.id)).map((c) => <option key={c.id} value={c.id}>{c.name}</option>)}
+              {CAST.filter((c) => !s.dead.includes(c.id)).map((c) => <option key={c.id} value={c.id}>{publicName(s, c.id)}</option>)}
             </select>
             <button type="button" className={btn} disabled={!hauntId || r.hell.lastHauntDay === s.day} onClick={() => act(ghostHaunt(s, hauntId))}>Haunt them tonight (+14 dread)</button>
             {r.hell.revengeTarget && !s.dead.includes(r.hell.revengeTarget as NpcId) && (
@@ -630,7 +632,7 @@ export function Round33PanelsB({
 
       {/* ——— NPC ghosts in the harbor ——— */}
       {r.npcGhosts.length > 0 && (
-        <Panel title="The Returned Dead">
+        <Panel title="The returned dead" when={inSection("undertide")}>
           {r.npcGhosts.map((g) => (
             <p key={g.npcId} className="text-sm"><strong>Ghost {g.name}</strong> — returned day {g.returnedDay}, entered in the Registry's RETURNS column.{g.grudge >= 50 ? " Their grudge has a name, and the harbor knows it is yours. Expect the haunting weather to find you." : " What they came back for, they have not said."}</p>
           ))}
@@ -638,7 +640,7 @@ export function Round33PanelsB({
       )}
 
       {/* ——— The Storybook (C13) ——— */}
-      <Panel title="The Storybook — This Run as a Gazette Chronicle">
+      <Panel title="The storybook — this run as a gazette chronicle" when={inSection("storybook")}>
         <p className="text-sm text-[var(--dim)]">The run, rendered as the Gazette would print it: chapters by era, the deeds, the headlines, the dead, the returns, the titles earned. Read it here, or take the file and keep it.</p>
         <div className="mt-2 flex gap-2">
           <button type="button" className={btn} onClick={() => setStoryOpen(!storyOpen)}>{storyOpen ? "Close the chronicle" : "Read the chronicle"}</button>

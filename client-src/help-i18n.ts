@@ -188,7 +188,7 @@ const en: HelpSection[] = [
     lines: [
       "Number keys 1 to 9 pick the choice with that number, in the order they are listed — in scenes and in sudden events alike.",
       "M goes back to the home screen (your game is saved; Continue picks it up exactly where you left it).",
-      "Q jumps to the City & quests shelf.",
+      "Q jumps to the City & quests tab.",
       "Esc closes a result card, or steps back from People, the Codex, Honors, Settings, the tutorial, or this Help to the game.",
       "Shortcuts never fire while you are typing — the type-your-own box is always yours.",
     ],
@@ -197,7 +197,7 @@ const en: HelpSection[] = [
     id: "sleep",
     heading: "Sleep, saves, and the plain-words panel",
     lines: [
-      "Sleep is a real system, in the Warden & home shelf: your own room, home with your family, your crew's base, a paid room at the Gull, or rough wherever you drop. Each place has its own comfort, safety, and dawn. Fatigue stops being a meter with no door.",
+      "Sleep is a real system, in the Warden tab (Rest & body): your own room, home with your family, your crew's base, a paid room at the Gull, or rough wherever you drop. Each place has its own comfort, safety, and dawn. Fatigue stops being a meter with no door.",
       "The game saves by itself after everything you do, and again when you leave or close the tab — Continue restores the exact scene, even a result still waiting for its Continue tap. The Saves button in the game's header also lets you save on purpose, copy a run into another ledger, or load a different one.",
       "The 'What's happening' panel under your stats explains, in plain words, where you are, what just happened, why, and what it means — for you and for the other side. Turn it off in Settings if you outgrow it.",
       "Nobody starts as your friend or your enemy. Every standing in this game is earned by your choices, and every outcome names who felt it and why.",
@@ -207,9 +207,9 @@ const en: HelpSection[] = [
     id: "harbor",
     heading: "The Wide Harbor — boards, tides, and the Undertide",
     lines: [
-      "Nine classes stand in the forge now, and twenty-six openings begin the story — each in the orbit of one of the harbor's own people, each with its own first thread. The Harbor Board in the City shelf posts contracts (take one at a time, work it where it lives, or betray it and be remembered for it), and the bounty book beside it posts prices — investigate before you hunt, because some prices are a frame's weapon.",
-      "The Drowned Quarter is the sixth district, and the tide rules it: the Harbor panel prints the day's tide table, high water closes the Quarter to walkers, and a licensed Ferryman crosses at any water. Ferryman shifts are worked from the Systems shelf; the Pits run a dueling ladder with seasons and grudges; Sef's auction nights sell rare lots, some of them traps — informants sell warnings, safehouses cool wanted heat, and mentors and apprentices share XP through a tended bond.",
-      "People text you now — spouses, rivals, the pleased and the furious — in the Inbox tab, alongside physical letters. Answer, or don't; mute anyone in their thread or in Settings. Deeds earn you epithets, and the harbor will call you by them. Your will is written on the Systems shelf, and a disputed will can be fought by the heir it names.",
+      "Nine classes stand in the forge now, and twenty-six openings begin the story — each in the orbit of one of the harbor's own people, each with its own first thread. The Harbor Board (City tab, Boards & bounties) posts contracts (take one at a time, work it where it lives, or betray it and be remembered for it), and the bounty book beside it posts prices — investigate before you hunt, because some prices are a frame's weapon.",
+      "The Drowned Quarter is the sixth district, and the tide rules it: the Harbor panel prints the day's tide table, high water closes the Quarter to walkers, and a licensed Ferryman crosses at any water. Ferryman shifts are worked from the wider-city tab (The wide harbor, Ferryman); the Pits run a dueling ladder with seasons and grudges; Sef's auction nights sell rare lots, some of them traps — informants sell warnings, safehouses cool wanted heat, and mentors and apprentices share XP through a tended bond.",
+      "People text you now — spouses, rivals, the pleased and the furious — in the Inbox tab, alongside physical letters. Answer, or don't; mute anyone in their thread or in Settings. Deeds earn you epithets, and the harbor will call you by them. Your will is written in the wider-city tab (The wide harbor, Mentorship & will), and a disputed will can be fought by the heir it names.",
       "And when a Warden dies — in a permadeath world — the dead go to the Undertide, the drowned mirror of the city. Seven stages stand between a soul and true life, the wicked facing harder roads; what passes all seven and returns hungry for revenge comes back as a Ghost, titled for all to see. The dead may instead move on — to an heir, or to a new life — and a finished run of any kind can seed a Legacy Run, a descendant who inherits an heirloom, an echoed name, and a world that remembers.",
     ],
   },
@@ -218,7 +218,7 @@ const en: HelpSection[] = [
     heading: "The afterlife — the Bright Shore, Ghosts, and the Guardian Angel",
     lines: [
       "The harbor is organized so nothing hides in a long scroll: Activity holds only what has happened in the game; Notes holds the game's notices, the world's notes, and your journal; News holds the Harbor Press, the rumor mill, and the city right now; the Inbox holds messages and letters. Every shelf's panels open one at a time, and long lists inside them are grouped under their own headings.",
-      "When an NPC dies, the afterlife book (People shelf) sorts their soul by the life they actually lived. The good go to the Bright Shore — paradise above the harbor mists. They do NOT come back; paradise is not a door. But they can guide the living: dreams, omens, warnings, and investigation hints, and you can seek their guidance once a day.",
+      "When an NPC dies, the afterlife book (People tab, Afterlife) sorts their soul by the life they actually lived. The good go to the Bright Shore — paradise above the harbor mists. They do NOT come back; paradise is not a door. But they can guide the living: dreams, omens, warnings, and investigation hints, and you can seek their guidance once a day.",
       "Everyone else goes down to the Undertide, and for the wicked it is pain and torment all the way down — the stages are harder for them by design. A dead soul returns ONLY by passing all seven stages, and returns as a Ghost, never as flesh. A returned Ghost lives one haunting: hunting the one who killed it, testifying to help an investigation, or menacing the whole harbor. A Ghost can be purged — bell, salt, and the names in order — and purging is FINAL: the soul is unmade, gone forever. Death is permanent; the Undertide road is a single second chance, and a purge burns even that. Nothing restores the purged.",
       "A Warden whose life reads bright (karma 25 or more) does not climb at death either: they rest on the Bright Shore and guide from there. The wicked and the contested climb the stair like everyone else below.",
       "The Guardian Angel: when you — or any character — stand at the very edge of death, there is a 4% chance a good soul from the Bright Shore reaches down and pulls the dying back to life. After any intervention, heaven is silent for at least 14 dawns. It cannot be summoned, bought, or planned around, and it never unmakes a murder or the years — it refuses deaths no living hand dealt, and the Warden's own wounds. When it fires, it is written into Activity and printed in News as the miracle it is.",

@@ -16,8 +16,9 @@ import { useMemo, useState } from "react";
 import type { GameState } from "./game/types";
 import {
 GAME_VERSION,
-GAME_VERSION_LABEL,
-WHATS_NEW,
+UPDATES,
+loadSeenUpdates,
+markUpdatesSeen,
 addSoloFeedback,
 loadSoloFeedback,
 type SoloFeedback,
@@ -76,21 +77,85 @@ export function FrontDoorStrip() {
   );
 }
 
-export function WhatsNewPanel() {
+export function WhatsNewPanel({ onSeenChange }: { onSeenChange?: () => void }) {
+  const [seen, setSeen] = useState<string[]>(() => loadSeenUpdates());
+  const [archiveOpen, setArchiveOpen] = useState(false);
+  const [archiveShown, setArchiveShown] = useState(3);
+  const unseen = UPDATES.filter((u) => !seen.includes(u.id));
+  const mark = (ids: string[]) => {
+    setSeen(markUpdatesSeen(ids));
+    onSeenChange?.();
+  };
+  const entry = (u: (typeof UPDATES)[number], withGotIt: boolean) => (
+    <article key={u.id} className="rounded-lg border border-[var(--border)] bg-[var(--bg)] p-3">
+      <p className="font-display text-[11px] font-bold tracking-widest uppercase">
+        Version {u.version} · {u.date}
+      </p>
+      <h4 className="mt-1 text-[15px] font-semibold">{u.title}</h4>
+      <ul className="mt-1 list-disc space-y-1 pl-5 text-sm leading-relaxed">
+        {u.lines.map((line, i) => (
+          <li key={i}>{line}</li>
+        ))}
+      </ul>
+      {withGotIt && (
+        <button type="button" className={`${btnAccent} mt-2`} onClick={() => mark([u.id])}>
+          Got it
+        </button>
+      )}
+    </article>
+  );
   return (
     <Panel title={`🆕 What's new — version ${GAME_VERSION}`}>
       <p className="text-sm leading-relaxed">
-        <strong>{GAME_VERSION_LABEL}.</strong> The update promise, in
-        writing: every update is tested against real saved games before
-        it ships — if an update would break your Warden's save, the
-        update doesn't go out. Your ledgers, your worlds, your dead
-        stay exactly where you left them.
+        Every update is tested against real saved games before it ships —
+        if an update would break your Warden's save, the update doesn't
+        go out. Your ledgers, your worlds, and your dead stay exactly
+        where you left them.
       </p>
-      <ul className="mt-2 list-disc space-y-1.5 pl-5 text-sm leading-relaxed">
-        {WHATS_NEW.map((n, i) => (
-          <li key={i}>{n}</li>
-        ))}
-      </ul>
+      {unseen.length === 0 ? (
+        <p className="mt-3 text-sm leading-relaxed" role="status">
+          You're all caught up — Version {GAME_VERSION}.
+        </p>
+      ) : (
+        <>
+          <div className="mt-3 space-y-3">{unseen.map((u) => entry(u, true))}</div>
+          {unseen.length > 1 && (
+            <button
+              type="button"
+              className={`${btn} mt-3`}
+              onClick={() => mark(unseen.map((u) => u.id))}
+            >
+              Mark all seen
+            </button>
+          )}
+        </>
+      )}
+      <div className="mt-4 border-t border-[var(--border)] pt-3">
+        <button
+          type="button"
+          className={btn}
+          aria-expanded={archiveOpen}
+          onClick={() => setArchiveOpen((v) => !v)}
+        >
+          {archiveOpen ? "Hide past updates" : `Past updates (${UPDATES.length})`}
+        </button>
+        {archiveOpen && (
+          <>
+            <div className="mt-3 space-y-3">
+              {UPDATES.slice(0, archiveShown).map((u) => entry(u, false))}
+            </div>
+            {UPDATES.length > archiveShown && (
+              <button
+                type="button"
+                className={`${btn} mt-2`}
+                onClick={() => setArchiveShown((n) => n + 3)}
+              >
+                Show more past updates ({UPDATES.length - archiveShown} older)
+              </button>
+            )}
+          </>
+        )}
+      </div>
     </Panel>
   );
 }
@@ -176,30 +241,42 @@ type ReplayFilter = "all" | "choices" | "typed";
 
 export function StoryReplayPanel({ state }: { state: GameState }) {
   const [filter, setFilter] = useState<ReplayFilter>("all");
-  const chapters = useMemo(() => {
-    const byChapter = new Map<number, typeof state.chronicle>();
-    for (const entry of state.chronicle) {
-      const list = byChapter.get(entry.chapter) ?? [];
-      list.push(entry);
-      byChapter.set(entry.chapter, list);
-    }
-    return [...byChapter.entries()].sort((a, b) => a[0] - b[0]);
-  }, [state.chronicle]);
+  const [chapter, setChapter] = useState<number>(0); // 0 = all chapters
+  const [query, setQuery] = useState("");
+  const [shownCount, setShownCount] = useState(15);
+  const chapters = useMemo(
+    () => [...new Set(state.chronicle.map((e) => e.chapter))].sort((a, b) => a - b),
+    [state.chronicle],
+  );
   const typedCount = state.chronicle.filter((e) => e.freeform).length;
-  const shown = (list: typeof state.chronicle) =>
-    filter === "all"
-      ? list
-      : filter === "typed"
-        ? list.filter((e) => e.freeform)
-        : list.filter((e) => !e.freeform);
+  const entries = useMemo(() => {
+    const q = query.trim().toLowerCase();
+    return state.chronicle.filter(
+      (e) =>
+        (chapter === 0 || e.chapter === chapter) &&
+        (filter === "all" || (filter === "typed" ? e.freeform : !e.freeform)) &&
+        (q === "" || `${e.sceneTitle} ${e.action} ${e.outcome}`.toLowerCase().includes(q)),
+    );
+  }, [state.chronicle, chapter, filter, query]);
+  const visible = entries.slice(0, shownCount);
+  const resetPage = () => setShownCount(15);
   return (
     <Panel title="📖 Your story, replayed — the book of this run">
       <p className="text-sm leading-relaxed">
-        Every decision in order, chapter by chapter — what you chose,
-        what you typed in your own words, and what it changed. Re-read
-        it like the book it is; the ending you earn is written by
-        exactly these pages.
+        Every decision in order — what you chose, what you typed in your
+        own words, and what it changed. One chapter at a time, or search
+        the whole book.
       </p>
+      <div className="mt-3 flex flex-wrap gap-1.5" role="tablist" aria-label="Story chapters">
+        <button type="button" role="tab" aria-selected={chapter === 0} className={chapter === 0 ? btnAccent : btn} onClick={() => { setChapter(0); resetPage(); }}>
+          All chapters
+        </button>
+        {chapters.map((c) => (
+          <button key={c} type="button" role="tab" aria-selected={chapter === c} className={chapter === c ? btnAccent : btn} onClick={() => { setChapter(c); resetPage(); }}>
+            Chapter {c}
+          </button>
+        ))}
+      </div>
       <div className="mt-2 flex flex-wrap gap-2" role="group" aria-label="Replay filter">
         {(
           [
@@ -212,55 +289,61 @@ export function StoryReplayPanel({ state }: { state: GameState }) {
             key={id}
             type="button"
             aria-pressed={filter === id}
-            onClick={() => setFilter(id)}
-            className={
-              filter === id
-                ? "font-display min-h-9 rounded-lg bg-[var(--accent)] px-2.5 py-1.5 text-[10px] font-bold tracking-widest text-[#101216] uppercase"
-                : btn
-            }
+            onClick={() => { setFilter(id); resetPage(); }}
+            className={filter === id ? btnAccent : btn}
           >
             {label}
           </button>
         ))}
       </div>
+      {state.chronicle.length > 15 && (
+        <>
+          <label className="sr-only" htmlFor="story-search">Search your story</label>
+          <input
+            id="story-search"
+            type="search"
+            value={query}
+            onChange={(e) => { setQuery(e.target.value); resetPage(); }}
+            placeholder="Search your story…"
+            className="mt-2 w-full rounded-lg border border-[var(--border)] bg-[var(--bg)] px-3 py-2 text-[15px]"
+          />
+        </>
+      )}
       {state.chronicle.length === 0 ? (
         <p className="mt-3 text-sm leading-relaxed text-[var(--dim)]">
           No pages yet. Make your first decision — kind, selfish,
           ruthless, or typed in your own words — and it lands here,
           word for word, forever.
         </p>
+      ) : entries.length === 0 ? (
+        <p className="mt-3 text-sm leading-relaxed text-[var(--dim)]">
+          Nothing in this part of the book matches. Try another chapter or
+          a shorter search.
+        </p>
       ) : (
-        <div className="mt-3 space-y-5">
-          {chapters.map(([chapter, entries]) => {
-            const visible = shown(entries);
-            if (visible.length === 0) return null;
-            return (
-              <section key={chapter} aria-label={`Chapter ${chapter}`}>
-                <h4 className="font-display border-b border-[var(--border)] pb-1 text-xs font-bold tracking-[0.25em] text-[var(--accent)] uppercase">
-                  Chapter {chapter}
-                </h4>
-                <ol className="mt-2 space-y-3">
-                  {visible.map((entry, i) => (
-                    <li key={i} className="text-sm">
-                      <p className="font-semibold">
-                        <span className="text-[var(--dim)]">{entry.sceneTitle}:</span>{" "}
-                        {entry.action}
-                        {entry.freeform && (
-                          <span className="font-display ml-2 text-[10px] tracking-widest text-[var(--accent)] uppercase">
-                            ✎ your own words
-                          </span>
-                        )}
-                      </p>
-                      <p className="mt-0.5 leading-relaxed text-[var(--dim)]">
-                        {entry.outcome}
-                      </p>
-                    </li>
-                  ))}
-                </ol>
-              </section>
-            );
-          })}
-        </div>
+        <>
+          <ol className="mt-3 space-y-3">
+            {visible.map((entry, i) => (
+              <li key={`${entry.chapter}-${i}`} className="text-sm">
+                <p className="font-semibold">
+                  <span className="text-[var(--dim)]">Ch. {entry.chapter} — {entry.sceneTitle}:</span>{" "}
+                  {entry.action}
+                  {entry.freeform && (
+                    <span className="font-display ml-2 text-[10px] tracking-widest text-[var(--accent)] uppercase">
+                      ✎ your own words
+                    </span>
+                  )}
+                </p>
+                <p className="mt-0.5 leading-relaxed text-[var(--dim)]">{entry.outcome}</p>
+              </li>
+            ))}
+          </ol>
+          {entries.length > shownCount && (
+            <button type="button" className={`${btn} mt-2`} onClick={() => setShownCount((n) => n + 15)}>
+              Show more ({entries.length - shownCount} more pages)
+            </button>
+          )}
+        </>
       )}
     </Panel>
   );

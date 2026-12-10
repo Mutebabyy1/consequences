@@ -59,8 +59,9 @@ const btnAccent =
 const btnDanger =
   "font-display min-h-9 rounded-lg border border-[var(--danger)] px-2.5 py-1.5 text-[10px] font-bold tracking-widest text-[var(--danger)] uppercase disabled:opacity-40";
 
-function Section({ title, badge, children }: { title: string; badge?: string; children: ReactNode }) {
+function Section({ title, badge, children, when = true }: { title: string; badge?: string; children: ReactNode; when?: boolean }) {
   const [open, setOpen] = useState(false);
+  if (!when) return null;
   return (
     <section className="mt-3 rounded-xl border border-[var(--border)] bg-[var(--surface)]" aria-label={title}>
       <button
@@ -80,7 +81,7 @@ function Section({ title, badge, children }: { title: string; badge?: string; ch
   );
 }
 
-export function Round18Panels({ state, act, busy }: { state: GameState; act: Act; busy: boolean }) {
+export function Round18Panels({ state, act, busy, group }: { state: GameState; act: Act; busy: boolean; group?: string }) {
   const s = state;
   const [allyPick, setAllyPick] = useState<string>("");
   const [childPick, setChildPick] = useState<string>("");
@@ -96,6 +97,7 @@ export function Round18Panels({ state, act, busy }: { state: GameState; act: Act
   return (
     <>
       <Section
+        when={!group || group === "gov"}
         title="The government — two karmas"
         badge={fallen ? `fallen, by ${s.r18.govFallen}` : `public ${view.publicKarma}${view.trueKarma !== null ? ` · true ${view.trueKarma}` : ""}`}
       >
@@ -177,6 +179,7 @@ export function Round18Panels({ state, act, busy }: { state: GameState; act: Act
       </Section>
 
       <Section
+        when={!group || group === "gov"}
         title="The Rule — who governs Vesskar"
         badge={reg ? `${reg.rulerName} · drift ${Math.round(reg.drift)}` : fallen ? "the chair is empty" : "the old government stands"}
       >
@@ -296,6 +299,7 @@ export function Round18Panels({ state, act, busy }: { state: GameState; act: Act
       </Section>
 
       <Section
+        when={!group || group === "quiet"}
         title="The Investigation — leads & the hunt"
         badge={`stage ${stage} of 4 · ${openLeads.length} lead${openLeads.length === 1 ? "" : "s"} open`}
       >
@@ -391,7 +395,8 @@ export function Round18Panels({ state, act, busy }: { state: GameState; act: Act
 
       {discovered ? (
         <Section
-          title="After the name — his way back"
+          when={!group || group === "quiet"}
+        title="After the name — his way back"
           badge={`standing ${Math.round(s.r18.cassianStanding)} · public karma ${Math.round(s.r18.cassianPublicKarma)}`}
         >
           <p className="text-[13px] leading-relaxed text-[var(--dim)]">
@@ -466,7 +471,7 @@ export function Round18Panels({ state, act, busy }: { state: GameState; act: Act
           </div>
         </Section>
       ) : (
-        <Section title="The hand in the dark" badge={`the hunt: stage ${stage} of 4`}>
+        <Section when={!group || group === "quiet"} title="The hand in the dark" badge={`the hunt: stage ${stage} of 4`}>
           <p className="text-[13px] leading-relaxed text-[var(--dim)]">
             Someone is pulling the villain's strings and holding the government's pen — the
             evidence for that much is real, and it is all anyone honestly has. There is no name
@@ -480,6 +485,7 @@ export function Round18Panels({ state, act, busy }: { state: GameState; act: Act
       )}
 
       <Section
+        when={!group || group === "quiet"}
         title="The standstill"
         badge={
           s.flags.includes("standstill_resolved")
@@ -535,6 +541,7 @@ export function Round18Panels({ state, act, busy }: { state: GameState; act: Act
       </Section>
 
       <Section
+        when={!group || group === "after"}
         title="The world's own book"
         badge={s.r18.deemedNpc.length ? `${s.r18.deemedNpc.length} deemed by the harbor` : "the law is universal"}
       >

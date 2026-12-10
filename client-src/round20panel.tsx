@@ -42,8 +42,9 @@ const btn =
 const btnAccent =
   "font-display min-h-9 rounded-lg bg-[var(--accent)] px-2.5 py-1.5 text-[10px] font-bold tracking-widest text-[#101216] uppercase disabled:opacity-40";
 
-function Section({ title, badge, children }: { title: string; badge?: string; children: ReactNode }) {
+function Section({ title, badge, children, when = true }: { title: string; badge?: string; children: ReactNode; when?: boolean }) {
   const [open, setOpen] = useState(false);
+  if (!when) return null;
   return (
     <section className="mt-3 rounded-xl border border-[var(--border)] bg-[var(--surface)]" aria-label={title}>
       <button
@@ -69,7 +70,7 @@ const KNOW_BADGE: Record<string, string> = {
   ignorant: "knows nothing",
 };
 
-export function Round20Panels({ state, act, busy }: { state: GameState; act: Act; busy: boolean }) {
+export function Round20Panels({ state, act, busy, group }: { state: GameState; act: Act; busy: boolean; group?: string }) {
   const s = state;
   const [carePick, setCarePick] = useState<string>("");
   const discovered = cassianDiscovered(s);
@@ -85,6 +86,7 @@ export function Round20Panels({ state, act, busy }: { state: GameState; act: Act
   return (
     <>
       <Section
+        when={!group || group === "gov"}
         title="The Press — two papers, one harbor"
         badge={shock ? "the headlines are moving prices" : openArcs.length ? `${openArcs.length} stor${openArcs.length === 1 ? "y" : "ies"} developing` : undefined}
       >
@@ -212,7 +214,7 @@ export function Round20Panels({ state, act, busy }: { state: GameState; act: Act
       </Section>
 
       {discovered && (
-        <Section title="Who knows — the truth, held per-person" badge={`${KNOWLEDGE_FIGURES.filter((f) => knowledgeOf(s, f.id) === "knows").length} know`}>
+        <Section when={!group || group === "quiet"} title="Who knows — the truth, held per-person" badge={`${KNOWLEDGE_FIGURES.filter((f) => knowledgeOf(s, f.id) === "knows").length} know`}>
           <p className="text-[13px] leading-relaxed text-[var(--dim)]">
             The government has known from the beginning — that is the standstill's other half.
             Everyone else holds exactly the portion they have earned, been told, or been burned
@@ -271,7 +273,7 @@ export function Round20Panels({ state, act, busy }: { state: GameState; act: Act
       )}
 
       {s.freeMode && fate === "jailed" && (
-        <Section title="The aftermath — a cell with a desk" badge={`network ${Math.round(s.r20.jailNet)}`}>
+        <Section when={!group || group === "after"} title="The aftermath — a cell with a desk" badge={`network ${Math.round(s.r20.jailNet)}`}>
           <p className="text-[13px] leading-relaxed text-[var(--dim)]">
             He is in the Salt Cells for the remainder of his life — and a life sentence, for a
             man like that, is a change of office, not an end of work. Information flows in and
@@ -315,7 +317,7 @@ export function Round20Panels({ state, act, busy }: { state: GameState; act: Act
       )}
 
       {s.freeMode && fate === "free" && discovered && (
-        <Section title="The aftermath — the door you left open" badge={s.r20.returned ? "he is back" : "he is out there"}>
+        <Section when={!group || group === "after"} title="The aftermath — the door you left open" badge={s.r20.returned ? "he is back" : "he is out there"}>
           <p className="text-[13px] leading-relaxed">
             {s.r20.returned
               ? "He came back — stronger, better funded, better hidden, educated by the season you gave him. His file stands open again where your ending had closed it, and the harbor is billing your mercy at his interest rates. What you do about him now is the rest of your life, the same as it ever was: paper, patience, and the doors that remain."
@@ -325,7 +327,7 @@ export function Round20Panels({ state, act, busy }: { state: GameState; act: Act
       )}
 
       {s.freeMode && fate === "killed" && s.r20.gemFound && (
-        <Section title="The aftermath — the ferry house" badge={`${s.r20.gemName}, ${boyAge}`}>
+        <Section when={!group || group === "after"} title="The aftermath — the ferry house" badge={`${s.r20.gemName}, ${boyAge}`}>
           <p className="text-[13px] leading-relaxed">
             The harbor's best-kept secret is a person: <strong>{s.r20.gemName}</strong>, nine
             years old when his father died by your hand, hidden above the ferry landing by people

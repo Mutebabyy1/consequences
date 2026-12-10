@@ -6,7 +6,7 @@
 // pipeline as every other round: state in, state + note out.
 
 import { useState, type ReactNode } from "react";
-import { CAST, type GameState, type NpcId } from "./game/types";
+import { CAST, publicName, type GameState, type NpcId } from "./game/types";
 import {
 CRIME_BOOK,
 GROUP_MARKS,
@@ -215,7 +215,7 @@ export function Round12Panels({
           >
             {living.map((c) => (
               <option key={c.id} value={c.id}>
-                {c.name} (level {npcLevel(state, c.id)})
+                {publicName(state, c.id)} (level {npcLevel(state, c.id)})
               </option>
             ))}
           </select>
@@ -565,7 +565,7 @@ export function Round12Panels({
                 ))}
                 {living.map((c) => (
                   <option key={c.id} value={c.id}>
-                    {c.name}
+                    {publicName(state, c.id)}
                   </option>
                 ))}
               </select>
@@ -637,7 +637,7 @@ export function Round12Panels({
                       <option value="">Choose a mentor…</option>
                       {living.map((m) => (
                         <option key={m.id} value={m.id}>
-                          {m.name} — {m.role}
+                          {publicName(state, m.id)} — {m.role}
                         </option>
                       ))}
                     </select>
@@ -755,7 +755,7 @@ export function Round12Panels({
             .map(({ c, lvl }) => (
               <li key={c.id} className="flex items-center justify-between gap-2 text-[13px]">
                 <span>
-                  {c.name}{" "}
+                  {publicName(state, c.id)}{" "}
                   <span className="text-[var(--dim)]">
                     {state.villainId === c.id ? "· holds the chair" : ""}{" "}
                     {(state.relationships[c.id] ?? 0) >= 40

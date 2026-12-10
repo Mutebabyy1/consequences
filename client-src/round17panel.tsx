@@ -7,7 +7,7 @@
 // and the two doors that end him.
 
 import { useState, type ReactNode } from "react";
-import { CAST, cassianDiscovered, type GameState } from "./game/types";
+import { CAST, cassianDiscovered, publicName, type GameState } from "./game/types";
 import { proofScore } from "./game/round16";
 import {
 CHARACTER_LADDER,
@@ -77,8 +77,9 @@ const btnAccent =
 const btnDanger =
   "font-display min-h-9 rounded-lg border border-[var(--danger)] px-2.5 py-1.5 text-[10px] font-bold tracking-widest text-[var(--danger)] uppercase disabled:opacity-40";
 
-function Section({ title, badge, children }: { title: string; badge?: string; children: ReactNode }) {
+function Section({ title, badge, children, when = true }: { title: string; badge?: string; children: ReactNode; when?: boolean }) {
   const [open, setOpen] = useState(false);
+  if (!when) return null;
   return (
     <section className="mt-3 rounded-xl border border-[var(--border)] bg-[var(--surface)]" aria-label={title}>
       <button
@@ -98,7 +99,7 @@ function Section({ title, badge, children }: { title: string; badge?: string; ch
   );
 }
 
-export function Round17Panels({ state, act, busy }: { state: GameState; act: Act; busy: boolean }) {
+export function Round17Panels({ state, act, busy, group }: { state: GameState; act: Act; busy: boolean; group?: string }) {
   const s = state;
   const cap = s.r17.capture;
   const terms = effectiveTerms(s);
@@ -110,6 +111,7 @@ export function Round17Panels({ state, act, busy }: { state: GameState; act: Act
   return (
     <>
       <Section
+        when={!group || group === "watch"}
         title="Taken — captivity, ransom & bait"
         badge={cap ? `${cap.whoName} is held` : ransomName(s)}
       >
@@ -165,7 +167,7 @@ export function Round17Panels({ state, act, busy }: { state: GameState; act: Act
         )}
       </Section>
 
-      <Section title="The Watch & the wanted poster" badge={`poster: ${terms.toUpperCase()} · ${s.r17.poster.reward}g`}>
+      <Section when={!group || group === "watch"} title="The Watch & the wanted poster" badge={`poster: ${terms.toUpperCase()} · ${s.r17.poster.reward}g`}>
         <p className="text-[13px] leading-relaxed text-[var(--dim)]">{watchDoctrineLine(s)}</p>
         <p className="mt-2 text-sm leading-relaxed">
           Your poster reads <strong>{terms.toUpperCase()}</strong> — {s.r17.poster.reward} gold,
@@ -196,7 +198,7 @@ export function Round17Panels({ state, act, busy }: { state: GameState; act: Act
         )}
       </Section>
 
-      <Section title="How they answer you — the ladders" badge={hostiles.length ? `${hostiles.length} climbing` : "no one at the bottom"}>
+      <Section when={!group || group === "watch"} title="How they answer you — the ladders" badge={hostiles.length ? `${hostiles.length} climbing` : "no one at the bottom"}>
         <p className="text-[13px] leading-relaxed text-[var(--dim)]">
           Every soul who hates you is on a ladder, and the ladder differs by kind. Plain folk
           weigh a hit, a revenge saved for its season, or the Watch's ear. CHARACTERS — the
@@ -222,7 +224,7 @@ export function Round17Panels({ state, act, busy }: { state: GameState; act: Act
         )}
       </Section>
 
-      <Section title="The Government of Vesskar" badge={`approval ${Math.round(s.r17.approval)}`}>
+      <Section when={!group || group === "gov"} title="The Government of Vesskar" badge={`approval ${Math.round(s.r17.approval)}`}>
         <p className="text-[13px] leading-relaxed text-[var(--dim)]">
           A real government: a Council, five ministries, a hero's public face — and, inside
           it, a shadow that scores every citizen in secret. Its history is written; its
@@ -309,7 +311,7 @@ export function Round17Panels({ state, act, busy }: { state: GameState; act: Act
         </div>
       </Section>
 
-      <Section title="The Karma Registry & the evidence locker" badge={s.r17.registryBurned ? "your file: ash" : s.r17.registryFound ? `your score: ${Math.round(s.r17.registryScore)}` : "unfound"}>
+      <Section when={!group || group === "gov"} title="The Karma Registry & the evidence locker" badge={s.r17.registryBurned ? "your file: ash" : s.r17.registryFound ? `your score: ${Math.round(s.r17.registryScore)}` : "unfound"}>
         {!s.r17.registryFound ? (
           <p className="text-[13px] leading-relaxed text-[var(--dim)]">
             Somewhere in the Census Office there is a scored file with your name on it —
@@ -365,7 +367,7 @@ export function Round17Panels({ state, act, busy }: { state: GameState; act: Act
                             className="rounded border border-[var(--border)] bg-[var(--surface)] px-1 py-0.5 text-[12px]"
                           >
                             {CAST.filter((c) => !s.dead.includes(c.id)).map((c) => (
-                              <option key={c.id} value={c.id}>{c.name}</option>
+                              <option key={c.id} value={c.id}>{publicName(s, c.id)}</option>
                             ))}
                           </select>
                         </label>
@@ -395,7 +397,7 @@ export function Round17Panels({ state, act, busy }: { state: GameState; act: Act
         </div>
       </Section>
 
-      <Section title="The Quiet Ward — the laboratory" badge={s.r17.labShutDown ? "shut down" : s.r17.labFound ? "found" : "a rumor with a river door"}>
+      <Section when={!group || group === "gov"} title="The Quiet Ward — the laboratory" badge={s.r17.labShutDown ? "shut down" : s.r17.labFound ? "found" : "a rumor with a river door"}>
         {!s.r17.labFound ? (
           <p className="text-[13px] leading-relaxed text-[var(--dim)]">
             The Ministry's fever hospital for the poor, behind the Bell Infirmary. Patients
@@ -461,7 +463,7 @@ export function Round17Panels({ state, act, busy }: { state: GameState; act: Act
         )}
       </Section>
 
-      <Section title="The shadow missions — digging up the state" badge={s.r17.exposed ? "EXPOSED" : `${SHADOW_MISSIONS.filter((m) => missionState(s, m.id) === "done").length} of ${SHADOW_MISSIONS.length} dug`}>
+      <Section when={!group || group === "gov"} title="The shadow missions — digging up the state" badge={s.r17.exposed ? "EXPOSED" : `${SHADOW_MISSIONS.filter((m) => missionState(s, m.id) === "done").length} of ${SHADOW_MISSIONS.length} dug`}>
         <p className="text-[13px] leading-relaxed text-[var(--dim)]">
           The faint evidence was always there — a roster, a margin, a hand that doesn't
           change. Digging up the rest is a campaign: six missions that uncover the shadow
@@ -523,7 +525,7 @@ export function Round17Panels({ state, act, busy }: { state: GameState; act: Act
         )}
       </Section>
 
-      <Section title="The Crier's people" badge={s.r17.leaksGiven ? `${s.r17.leaksGiven} leak${s.r17.leaksGiven > 1 ? "s" : ""} printed` : "no leaks yet"}>
+      <Section when={!group || group === "gov"} title="The Crier's people" badge={s.r17.leaksGiven ? `${s.r17.leaksGiven} leak${s.r17.leaksGiven > 1 ? "s" : ""} printed` : "no leaks yet"}>
         <p className="text-[13px] leading-relaxed text-[var(--dim)]">
           Journalists are people in the web: sources, allies, targets — and, in one case, a
           quiet man's unknowing mouthpiece of thirty years. Leaks spend evidence and move
@@ -553,6 +555,7 @@ export function Round17Panels({ state, act, busy }: { state: GameState; act: Act
       </Section>
 
       <Section
+        when={!group || group === "quiet"}
         title="The quiet man — trust, claims & traces"
         badge={s.r16.cassianDone ? `dealt with: ${s.r16.cassianDone}` : `trust ${Math.round(s.r17.cassianTrust)} · proof ${proofScore(s)}`}
       >
@@ -669,7 +672,7 @@ export function Round17Panels({ state, act, busy }: { state: GameState; act: Act
         )}
       </Section>
 
-      <Section title="Strengths & weaknesses — the dossiers" badge="nobody is flat">
+      <Section when={!group || group === "quiet"} title="Strengths & weaknesses — the dossiers" badge="nobody is flat">
         <p className="text-[13px] leading-relaxed text-[var(--dim)]">
           Every villain, hero, and anti-hero in this harbor carries both columns. The chair's
           holder bends the same way: a cruel holder's house is full of doors; a careful

@@ -43,11 +43,21 @@ export const MP_FEATURES: { title: string; text: string }[] = [
 
 export function HelpScreen({ onBack }: { onBack: () => void }): ReactNode {
   const [lang, setLang] = useState<UiLanguage>(() => loadSettings().language);
+  const [sectionId, setSectionId] = useState<string>("");
+  const [query, setQuery] = useState("");
   const sections = helpSections(lang);
   const pick = (next: UiLanguage) => {
     setLang(next);
     saveSettings({ ...loadSettings(), language: next });
   };
+  const q = query.trim().toLowerCase();
+  const matches = q
+    ? sections.filter((sec) =>
+        `${sec.heading} ${sec.lines.join(" ")}`.toLowerCase().includes(q),
+      )
+    : sections;
+  const active =
+    matches.find((sec) => sec.id === sectionId) ?? matches[0] ?? null;
   return (
     <div className="mx-auto w-full max-w-2xl px-4 pt-6 pb-16" dir={isRtlLanguage(lang) ? "rtl" : "ltr"}>
       <button
@@ -80,24 +90,63 @@ export function HelpScreen({ onBack }: { onBack: () => void }): ReactNode {
         {uiText(lang, "help")} — Vesskar
       </h1>
 
-      {sections.map((sec) => (
-        <section key={sec.id} aria-label={sec.heading}>
-          <h2 className="font-display mt-7 text-base font-bold tracking-widest uppercase">
+      <label className="sr-only" htmlFor="help-search">
+        Search help
+      </label>
+      <input
+        id="help-search"
+        type="search"
+        value={query}
+        onChange={(e) => setQuery(e.target.value)}
+        placeholder="Search help…"
+        className="mt-4 w-full rounded-lg border border-[var(--border)] bg-[var(--surface)] px-3 py-2.5 text-base"
+      />
+
+      <div
+        className="mt-3 flex flex-wrap gap-1.5"
+        role="tablist"
+        aria-label="Help sections"
+      >
+        {matches.map((sec) => (
+          <button
+            key={sec.id}
+            type="button"
+            role="tab"
+            aria-selected={active?.id === sec.id}
+            onClick={() => setSectionId(sec.id)}
+            className={
+              active?.id === sec.id
+                ? "font-display min-h-9 rounded-lg bg-[var(--accent)] px-2.5 py-1.5 text-[10px] font-bold tracking-widest text-[var(--on-accent)] uppercase"
+                : "font-display min-h-9 rounded-lg border border-[var(--border)] px-2.5 py-1.5 text-[10px] font-semibold tracking-widest uppercase"
+            }
+          >
             {sec.heading}
+          </button>
+        ))}
+      </div>
+
+      {active ? (
+        <section key={active.id} aria-label={active.heading}>
+          <h2 className="font-display mt-6 text-base font-bold tracking-widest uppercase">
+            {active.heading}
           </h2>
-          {sec.lines.map((line, i) => (
+          {active.lines.map((line, i) => (
             <p key={i} className="mt-2 text-[15px] leading-relaxed">
               {line}
             </p>
           ))}
         </section>
-      ))}
+      ) : (
+        <p className="mt-6 text-[15px] leading-relaxed text-[var(--dim)]">
+          No help section matches that search. Try a shorter word.
+        </p>
+      )}
 
       <div className="mt-10">
         <button
           type="button"
           onClick={onBack}
-          className="font-display min-h-11 rounded-xl bg-[var(--accent)] px-6 py-3 text-sm font-bold tracking-widest text-[#101216] uppercase"
+          className="font-display min-h-11 rounded-xl bg-[var(--accent)] px-6 py-3 text-sm font-bold tracking-widest text-[var(--on-accent)] uppercase"
         >
           {uiText(lang, "back")}
         </button>

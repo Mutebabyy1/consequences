@@ -513,14 +513,15 @@ function DirectorSection({ state, act }: { state: GameState; act: Act }) {
   );
 }
 
-export function Round14Panels({ state, act }: { state: GameState; act: Act }): ReactNode {
+export function Round14Panels({ state, act, group }: { state: GameState; act: Act; group?: string }): ReactNode {
+  const show = (g: string) => !group || group === g;
   return (
     <>
-      <LinesSection state={state} act={act} />
-      <InsuranceSection state={state} act={act} />
-      <WatchSection state={state} act={act} />
-      <LootSection state={state} act={act} />
-      <DirectorSection state={state} act={act} />
+      {show("after") && <LinesSection state={state} act={act} />}
+      {show("gov") && <InsuranceSection state={state} act={act} />}
+      {show("watch") && <WatchSection state={state} act={act} />}
+      {show("after") && <LootSection state={state} act={act} />}
+      {show("after") && <DirectorSection state={state} act={act} />}
     </>
   );
 }

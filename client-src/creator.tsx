@@ -12,6 +12,7 @@ import { karmaLabel, relationshipLabel, reputationLabel, type WardenIdentity } f
 import { GENDERS, HERITAGES, LANGUAGE_OPTIONS, ORIENTATIONS, SKIN_TONES, identityLineOf } from "./game/round8";
 import { freePlayStart, rollSeed } from "./game/round11";
 import { loadSettings } from "./settings";
+import { SubNav } from "./round24panel";
 
 const EMPTY_IDENTITY: WardenIdentity = { skin: "", heritage: "", gender: "", orientation: "", languages: [] };
 
@@ -632,11 +633,61 @@ function parseFreeRun(raw: string | null): FreePlayRun | null {
   if (!raw) return null;
   try {
     const parsed = JSON.parse(raw) as FreePlayRun;
-    if (parsed && typeof parsed.worldTitle === "string" && parsed.stats) {
-      return parsed;
+    if (
+      parsed &&
+      typeof parsed === "object" &&
+      !Array.isArray(parsed) &&
+      typeof parsed.worldTitle === "string" &&
+      parsed.stats &&
+      typeof parsed.stats === "object"
+    ) {
+      const num = (v: unknown, d: number, lo: number, hi: number) =>
+        typeof v === "number" && Number.isFinite(v)
+          ? Math.min(hi, Math.max(lo, v))
+          : d;
+      const stats = parsed.stats as unknown as Record<string, unknown>;
+      return {
+        ...parsed,
+        stats: {
+          reputation: num(stats.reputation, 50, 0, 100),
+          karma: num(stats.karma, 0, -100, 100),
+          power: num(stats.power, 20, 0, 100),
+          wealth: num(stats.wealth, 30, 0, 100),
+        },
+        turn: Math.max(0, Math.floor(num(parsed.turn, 0, 0, 1_000_000))),
+        over: parsed.over === true,
+        narration: typeof parsed.narration === "string" ? parsed.narration : "",
+        suggestions: Array.isArray(parsed.suggestions)
+          ? parsed.suggestions.filter((x) => typeof x === "string").slice(0, 8)
+          : [],
+        characters: Array.isArray(parsed.characters)
+          ? parsed.characters.filter(
+              (c) => !!c && typeof c === "object" && typeof c.name === "string",
+            )
+          : [],
+        history: Array.isArray(parsed.history)
+          ? parsed.history
+              .filter(
+                (h) =>
+                  !!h &&
+                  typeof h === "object" &&
+                  typeof h.action === "string" &&
+                  typeof h.narration === "string",
+              )
+              .slice(-300)
+          : [],
+        relationships:
+          parsed.relationships && typeof parsed.relationships === "object"
+            ? Object.fromEntries(
+                Object.entries(parsed.relationships).filter(
+                  (e) => typeof e[1] === "number" && Number.isFinite(e[1]),
+                ),
+              )
+            : {},
+      } as FreePlayRun;
     }
   } catch {
-    /* fall through */
+    console.error("[heal] free-parse");
   }
   return null;
 }
@@ -662,6 +713,9 @@ export function CreatorMode({ onBack }: { onBack: () => void }) {
   });
 
   const [view, setView] = useState<"hub" | "play">("hub");
+  const [hubView, setHubView] = useState<"characters" | "worlds" | "import" | "free">("characters");
+  const [hubQuery, setHubQuery] = useState("");
+  const [hubShown, setHubShown] = useState(12);
   const [editingChar, setEditingChar] = useState<CustomCharacter | null>(null);
   const [showCharForm, setShowCharForm] = useState(false);
   const [editingWorld, setEditingWorld] = useState<CustomWorld | null>(null);
@@ -669,6 +723,9 @@ export function CreatorMode({ onBack }: { onBack: () => void }) {
   const [confirmDelete, setConfirmDelete] = useState<string | null>(null);
   const [selectedWorldId, setSelectedWorldId] = useState<number | null>(null);
   const [selectedChars, setSelectedChars] = useState<Set<number>>(new Set());
+  const [pickerQuery, setPickerQuery] = useState("");
+  const [pickerWorldsShown, setPickerWorldsShown] = useState(8);
+  const [pickerCharsShown, setPickerCharsShown] = useState(16);
   const [setupError, setSetupError] = useState<string | null>(null);
 
   const [shareFor, setShareFor] = useState<string | null>(null);
@@ -733,7 +790,7 @@ export function CreatorMode({ onBack }: { onBack: () => void }) {
     }) => await api.upsertCharacter(args),
     onSuccess: () => {
       void queryClient.invalidateQueries({ queryKey: ["characters"] });
-      setImportMsg("Character imported — they're in your people above, ready to cast.");
+      setImportMsg("Character imported — they're in your Characters, ready to cast.");
       setImportText("");
     },
     onError: (e) =>
@@ -754,7 +811,7 @@ export function CreatorMode({ onBack }: { onBack: () => void }) {
     }) => await api.upsertWorld(args),
     onSuccess: () => {
       void queryClient.invalidateQueries({ queryKey: ["worlds"] });
-      setImportMsg("World imported — it's in your worlds above, ready to step into.");
+      setImportMsg("World imported — it's in your Worlds, ready to step into.");
       setImportText("");
     },
     onError: (e) =>
@@ -1004,7 +1061,7 @@ export function CreatorMode({ onBack }: { onBack: () => void }) {
   });
 
   const takeTurn = (actionText: string) => {
-    if (!run || run.over) return;
+    if (!run || run.over || turnMutation.isPending) return;
     const text = actionText.trim();
     if (!text) {
       setFreeError("Type what you do or say — anything. This world answers to you.");
@@ -1284,6 +1341,20 @@ export function CreatorMode({ onBack }: { onBack: () => void }) {
           your free-play story live here, separate from the campaign.
         </p>
 
+        <div className="mt-5">
+          <SubNav
+            label="Creator sections"
+            value={hubView}
+            onChange={(id) => { setHubView(id as typeof hubView); setHubQuery(""); setHubShown(12); }}
+            tabs={[
+              ["characters", `👥 Characters · ${characters.length}`],
+              ["worlds", `🌍 Worlds · ${worlds.length}`],
+              ["import", "📥 Import"],
+              ["free", "▶ Free play"],
+            ]}
+          />
+        </div>
+
         {run && !run.over && (
           <div className="mt-5 rounded-xl border border-[var(--accent)] bg-[var(--surface)] p-4">
             <p className="font-semibold">
@@ -1341,7 +1412,8 @@ export function CreatorMode({ onBack }: { onBack: () => void }) {
         )}
 
         {/* Characters */}
-        <section className="mt-8">
+        {hubView === "characters" && (
+        <section className="mt-6">
           <div className="flex items-center justify-between">
             <h2 className="font-display text-sm font-bold tracking-widest uppercase">
               Your characters · {characters.length}
@@ -1378,8 +1450,15 @@ export function CreatorMode({ onBack }: { onBack: () => void }) {
               chaos gremlin, anyone — with a personality they'll actually act on.
             </p>
           ) : (
+            <>
+            {characters.length > 12 && (
+              <>
+                <label className="sr-only" htmlFor="creator-char-search">Search characters</label>
+                <input id="creator-char-search" type="search" value={hubQuery} onChange={(e) => { setHubQuery(e.target.value); setHubShown(12); }} placeholder="Search characters…" className="mt-3 w-full rounded-lg border border-[var(--border)] bg-[var(--surface)] px-3 py-2 text-[15px]" />
+              </>
+            )}
             <ul className="mt-3 space-y-3">
-              {characters.map((c) => (
+              {characters.filter((c) => hubQuery.trim() === "" || `${c.name} ${c.role} ${c.personality}`.toLowerCase().includes(hubQuery.trim().toLowerCase())).slice(0, hubShown).map((c) => (
                 <li key={c.id} className="rounded-xl border border-[var(--border)] bg-[var(--surface)] p-4">
                   <div className="flex gap-3">
                     <div
@@ -1522,11 +1601,17 @@ export function CreatorMode({ onBack }: { onBack: () => void }) {
                 </li>
               ))}
             </ul>
+            {characters.length > hubShown && (
+              <button type="button" onClick={() => setHubShown((n) => n + 12)} className="font-display mt-3 min-h-10 rounded-lg border border-[var(--border)] px-4 py-2 text-[11px] font-semibold tracking-widest uppercase">Show more characters</button>
+            )}
+            </>
           )}
         </section>
 
+        )}
         {/* Worlds */}
-        <section className="mt-8">
+        {hubView === "worlds" && (
+        <section className="mt-6">
           <div className="flex items-center justify-between">
             <h2 className="font-display text-sm font-bold tracking-widest uppercase">
               Your worlds · {worlds.length}
@@ -1564,8 +1649,15 @@ export function CreatorMode({ onBack }: { onBack: () => void }) {
               can live in it.
             </p>
           ) : (
+            <>
+            {worlds.length > 12 && (
+              <>
+                <label className="sr-only" htmlFor="creator-world-search">Search worlds</label>
+                <input id="creator-world-search" type="search" value={hubQuery} onChange={(e) => { setHubQuery(e.target.value); setHubShown(12); }} placeholder="Search worlds…" className="mt-3 w-full rounded-lg border border-[var(--border)] bg-[var(--surface)] px-3 py-2 text-[15px]" />
+              </>
+            )}
             <ul className="mt-3 space-y-3">
-              {worlds.map((w) => (
+              {worlds.filter((w) => hubQuery.trim() === "" || `${w.title} ${w.setting}`.toLowerCase().includes(hubQuery.trim().toLowerCase())).slice(0, hubShown).map((w) => (
                 <li key={w.id} className="rounded-xl border border-[var(--border)] bg-[var(--surface)] p-4">
                   <p className="font-display font-bold">{w.title}</p>
                   {(w.era || w.tone) && (
@@ -1689,16 +1781,22 @@ export function CreatorMode({ onBack }: { onBack: () => void }) {
                 </li>
               ))}
             </ul>
+            {worlds.length > hubShown && (
+              <button type="button" onClick={() => setHubShown((n) => n + 12)} className="font-display mt-3 min-h-10 rounded-lg border border-[var(--border)] px-4 py-2 text-[11px] font-semibold tracking-widest uppercase">Show more worlds</button>
+            )}
+            </>
           )}
         </section>
 
+        )}
         {/* Creation codes: import */}
-        <section className="mt-8 rounded-xl border border-[var(--border)] bg-[var(--surface)] p-4">
+        {hubView === "import" && (
+        <section className="mt-6 rounded-xl border border-[var(--border)] bg-[var(--surface)] p-4">
           <h2 className="font-display text-sm font-bold tracking-widest uppercase">
             Import a creation code
           </h2>
           <p className="mt-2 text-sm leading-relaxed text-[var(--dim)]">
-            Every character and world has a Share code (on its card above).
+            Every character and world has a Share code (on its card).
             Paste one here — yours from a backup, or another player's — and
             it joins your creations as a fresh copy. The code itself says
             whether it's a person or a place.
@@ -1735,22 +1833,48 @@ export function CreatorMode({ onBack }: { onBack: () => void }) {
           )}
         </section>
 
+        )}
         {/* Free play setup */}
-        <section className="mt-8 rounded-xl border border-[var(--border)] bg-[var(--surface)] p-4">
+        {hubView === "free" && (
+        <section className="mt-6 rounded-xl border border-[var(--border)] bg-[var(--surface)] p-4">
           <h2 className="font-display text-sm font-bold tracking-widest uppercase">
             Free play — step into a world
           </h2>
           {worlds.length === 0 || characters.length === 0 ? (
             <p className="mt-2 text-sm leading-relaxed text-[var(--dim)]">
               You need at least one world and one character to start. Create
-              them above — it takes a minute, and they're yours forever.
+              them in Characters and Worlds — it takes a minute, and they're yours forever.
             </p>
           ) : (
             <>
+              <label htmlFor="free-picker-search" className={`${labelCls} mt-3 block`}>
+                Search worlds and people
+              </label>
+              <input
+                id="free-picker-search"
+                type="search"
+                value={pickerQuery}
+                onChange={(e) => {
+                  setPickerQuery(e.target.value);
+                  setPickerWorldsShown(8);
+                  setPickerCharsShown(16);
+                }}
+                placeholder="Name, role, or title…"
+                className="mt-1.5 w-full rounded-lg border border-[var(--border)] bg-[var(--bg)] px-3 py-2 text-[16px]"
+              />
               <div className="mt-3">
                 <p className={labelCls}>World</p>
                 <div className="mt-1 space-y-2">
-                  {worlds.map((w) => (
+                  {worlds
+                    .filter(
+                      (w) =>
+                        w.id === selectedWorldId ||
+                        pickerQuery.trim() === "" ||
+                        `${w.title} ${w.setting}`.toLowerCase().includes(pickerQuery.trim().toLowerCase()),
+                    )
+                    .sort((a, b) => Number(b.id === selectedWorldId) - Number(a.id === selectedWorldId))
+                    .slice(0, pickerWorldsShown)
+                    .map((w) => (
                     <button
                       key={w.id}
                       type="button"
@@ -1764,13 +1888,32 @@ export function CreatorMode({ onBack }: { onBack: () => void }) {
                     >
                       <span className="font-semibold">{w.title}</span>
                     </button>
-                  ))}
+                    ))}
                 </div>
+                {worlds.filter(
+                  (w) =>
+                    w.id === selectedWorldId ||
+                    pickerQuery.trim() === "" ||
+                    `${w.title} ${w.setting}`.toLowerCase().includes(pickerQuery.trim().toLowerCase()),
+                ).length > pickerWorldsShown && (
+                  <button type="button" onClick={() => setPickerWorldsShown((n) => n + 8)} className="font-display mt-2 min-h-9 rounded-lg border border-[var(--border)] px-3 py-1.5 text-[10px] font-semibold tracking-widest uppercase">
+                    Show more worlds
+                  </button>
+                )}
               </div>
               <div className="mt-4">
-                <p className={labelCls}>Who's in this story — up to 8</p>
+                <p className={labelCls}>Who's in this story — up to 8 ({selectedChars.size} chosen)</p>
                 <div className="mt-1 flex flex-wrap gap-2">
-                  {characters.map((c) => {
+                  {characters
+                    .filter(
+                      (c) =>
+                        selectedChars.has(c.id) ||
+                        pickerQuery.trim() === "" ||
+                        `${c.name} ${c.role}`.toLowerCase().includes(pickerQuery.trim().toLowerCase()),
+                    )
+                    .sort((a, b) => Number(selectedChars.has(b.id)) - Number(selectedChars.has(a.id)))
+                    .slice(0, pickerCharsShown)
+                    .map((c) => {
                     const on = selectedChars.has(c.id);
                     return (
                       <button
@@ -1794,8 +1937,18 @@ export function CreatorMode({ onBack }: { onBack: () => void }) {
                         {c.name}
                       </button>
                     );
-                  })}
+                    })}
                 </div>
+                {characters.filter(
+                  (c) =>
+                    selectedChars.has(c.id) ||
+                    pickerQuery.trim() === "" ||
+                    `${c.name} ${c.role}`.toLowerCase().includes(pickerQuery.trim().toLowerCase()),
+                ).length > pickerCharsShown && (
+                  <button type="button" onClick={() => setPickerCharsShown((n) => n + 16)} className="font-display mt-2 min-h-9 rounded-lg border border-[var(--border)] px-3 py-1.5 text-[10px] font-semibold tracking-widest uppercase">
+                    Show more people
+                  </button>
+                )}
               </div>
               {setupError && (
                 <p className="mt-3 text-sm text-[var(--danger)]" role="alert">{setupError}</p>
@@ -1810,6 +1963,7 @@ export function CreatorMode({ onBack }: { onBack: () => void }) {
             </>
           )}
         </section>
+        )}
       </main>
     </div>
   );

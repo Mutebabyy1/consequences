@@ -42,8 +42,9 @@ const btnAccent =
 const btnDanger =
   "font-display min-h-9 rounded-lg border border-[var(--danger)] px-2.5 py-1.5 text-[10px] font-bold tracking-widest text-[var(--danger)] uppercase disabled:opacity-40";
 
-function Section({ title, badge, children }: { title: string; badge?: string; children: ReactNode }) {
+function Section({ title, badge, children, when = true }: { title: string; badge?: string; children: ReactNode; when?: boolean }) {
   const [open, setOpen] = useState(false);
+  if (!when) return null;
   return (
     <section className="mt-3 rounded-xl border border-[var(--border)] bg-[var(--surface)]" aria-label={title}>
       <button
@@ -78,7 +79,7 @@ function Steps({ steps }: { steps: { label: string; done: boolean }[] }) {
   );
 }
 
-export function Round16Panels({ state, act, busy }: { state: GameState; act: Act; busy: boolean }) {
+export function Round16Panels({ state, act, busy, group }: { state: GameState; act: Act; busy: boolean; group?: string }) {
   const s = state;
   const holder = chairHolder(s);
   const temp = holderTemperament(s);
@@ -91,6 +92,7 @@ export function Round16Panels({ state, act, busy }: { state: GameState; act: Act
   return (
     <>
       <Section
+        when={!group || group === "chair"}
         title="Bringing them down — the chair"
         badge={holderIsWarden ? "the chair is yours" : chairGone ? "the chair stands empty" : `held by ${holder.name}`}
       >
@@ -182,7 +184,7 @@ export function Round16Panels({ state, act, busy }: { state: GameState; act: Act
         )}
       </Section>
 
-      <Section title="The lieutenants — Corin Ash & the Widow Lace" badge="each one down weakens the chair">
+      <Section when={!group || group === "chair"} title="The lieutenants — Corin Ash & the Widow Lace" badge="each one down weakens the chair">
         <p className="text-[13px] leading-relaxed text-[var(--dim)]">
           The chair's flanks. Kill them, expose them, flip them, or
           ruin them — every one down strips +8 from the chair's
@@ -230,6 +232,7 @@ export function Round16Panels({ state, act, busy }: { state: GameState; act: Act
       </Section>
 
       <Section
+        when={!group || group === "quiet"}
         title={cassianDiscovered(s) ? "The quiet man — the case against Cassian Wren" : "The quiet man — the case against the hand in the dark"}
         badge={s.r16.cassianDone ? `dealt with: ${s.r16.cassianDone}` : `proof ${proof}`}
       >
