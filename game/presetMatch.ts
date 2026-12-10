@@ -203,5 +203,40 @@ export function matchPresetChoice(
   if (best < MIN_SCORE) return null;
   if (best - second < MIN_MARGIN) return null;
   if (second > 0 && best < 2 * second) return null;
+
+  // Negation and hypothetical framing never fire a preset: "I don't
+  // ask which parts she invented" is the opposite deed, and "what
+  // would happen if I invented…?" is a question about the deed, not
+  // the deed. A negation that is part of the winning choice's own
+  // wording ("Exile, not death") is the choice speaking, not a
+  // refusal — that still matches.
+  const rawWords = (text: string) =>
+    new Set(
+      text
+        .toLowerCase()
+        .replace(/['’]/g, "")
+        .replace(/[^a-z0-9]+/g, " ")
+        .split(/\s+/)
+        .filter(Boolean),
+    );
+  const NEGATIONS = new Set([
+    "not", "no", "never", "dont", "doesnt", "didnt", "cant", "wont",
+    "isnt", "arent", "wasnt", "werent", "couldnt", "shouldnt",
+    "wouldnt", "hasnt", "havent", "refuse", "refuses", "refusing",
+    "refused", "nor", "neither",
+  ]);
+  const winner = choices.find((c) => c.id === bestId);
+  const winnerWords = rawWords(`${winner?.label ?? ""} ${winner?.detail ?? ""}`);
+  for (const w of rawWords(playerAction)) {
+    if (NEGATIONS.has(w) && !winnerWords.has(w)) return null;
+  }
+  const lowered = playerAction.toLowerCase();
+  if (
+    /\b(what|how) would happen\b/.test(lowered) ||
+    /^\s*if\b/.test(lowered) ||
+    /\bif i (were|was|did|had)\b/.test(lowered)
+  ) {
+    return null;
+  }
   return bestId;
 }

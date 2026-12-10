@@ -11,7 +11,7 @@
 //     simply responds.
 
 import { defineAction, z, type ActionsModule, type Ctx } from "@hatch/space-sdk";
-import { desc, eq } from "drizzle-orm";
+import { desc, eq, inArray } from "drizzle-orm";
 import * as schema from "./schema";
 import { matchPresetChoice } from "./presetMatch";
 
@@ -129,6 +129,8 @@ const mpWorldPayloadSchema = z.object({
   code: z.string(),
   closed: z.boolean(),
   isHost: z.boolean(),
+  version: z.string(),
+  unchanged: z.boolean(),
   worldJson: z.string(),
   players: z.array(
     z.object({
@@ -246,6 +248,45 @@ export const Actions = {
     response: z.object({ ok: z.literal(true) }),
     async handler(ctx, args) {
       const db = ctx.db<typeof schema>();
+      // The server never stores bytes it cannot read back: the save
+      // must be a JSON object, and a campaign ledger's run must be
+      // null or an object. A rejected write keeps the old row.
+      let incoming: Record<string, unknown>;
+      try {
+        const parsed: unknown = JSON.parse(args.data);
+        if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+          throw new Error("shape");
+        }
+        incoming = parsed as Record<string, unknown>;
+      } catch {
+        throw new Error("That save doesn't read — the stored ledger is untouched.");
+      }
+      if (args.slot !== 2) {
+        const run = incoming.run;
+        if (run !== null && run !== undefined && (typeof run !== "object" || Array.isArray(run))) {
+          throw new Error("That save doesn't read — the stored ledger is untouched.");
+        }
+      }
+      // Write versioning: a save carrying an older sequence than
+      // the stored ledger is a stale autosave racing a newer one —
+      // refuse it so the newer state stands.
+      const existing = await db
+        .select()
+        .from(schema.gameSaves)
+        .where(eq(schema.gameSaves.id, args.slot))
+        .limit(1);
+      const storedRow = existing[0];
+      if (storedRow && typeof incoming.seq === "number") {
+        try {
+          const stored = JSON.parse(storedRow.data) as Record<string, unknown>;
+          if (typeof stored.seq === "number" && incoming.seq < stored.seq) {
+            throw new Error("A newer save already stands in this ledger.");
+          }
+        } catch (e) {
+          if (e instanceof Error && e.message.startsWith("A newer save")) throw e;
+          // Stored bytes unreadable: the incoming readable save wins.
+        }
+      }
       // createdAt is written only by the insert itself: the first save
       // a ledger ever receives stamps its creation; every later save
       // updates data/updatedAt and leaves the creation stamp alone.
@@ -750,7 +791,8 @@ export const Actions = {
     }),
     async handler(ctx, args) {
       const db = ctx.db<typeof schema>();
-      parsePlayerState(args.playerState); // validates the seat's shape
+      const hostState = parsePlayerState(args.playerState);
+      hostState.goldStats = { earned: 0, spent: 0, baseline: hostState.gold };
       let code = "";
       for (let attempt = 0; attempt < 6 && !code; attempt++) {
         const candidate = makeJoinCode();
@@ -808,7 +850,7 @@ export const Actions = {
           worldId: worldRow.id,
           token,
           name: args.wardenName,
-          state: args.playerState,
+          state: JSON.stringify(hostState),
         })
         .returning({ id: schema.mpPlayers.id });
       const playerRow = insertedPlayer[0];
@@ -832,6 +874,7 @@ export const Actions = {
     async handler(ctx, args) {
       const db = ctx.db<typeof schema>();
       const joinState = parsePlayerState(args.playerState);
+      joinState.goldStats = { earned: 0, spent: 0, baseline: joinState.gold };
       const code = args.code.toUpperCase().replace(/[^A-Z0-9]/g, "");
       const worlds = await db
         .select()
@@ -858,7 +901,7 @@ export const Actions = {
           worldId: worldRow.id,
           token,
           name: args.wardenName,
-          state: args.playerState,
+          state: JSON.stringify(joinState),
         })
         .returning({ id: schema.mpPlayers.id });
       const row = inserted[0];
@@ -887,15 +930,33 @@ export const Actions = {
       worldId: z.number().int().positive(),
       playerId: z.number().int().positive(),
       token: z.string().min(8).max(64),
+      knownVersion: z.string().max(64).optional(),
     }),
     response: mpWorldPayloadSchema,
     async handler(ctx, args): Promise<z.infer<typeof mpWorldPayloadSchema>> {
       const db = ctx.db<typeof schema>();
-      const { worldRow } = await authMpPlayer(ctx, args.worldId, args.playerId, args.token);
-      await db
-        .update(schema.mpPlayers)
-        .set({ lastSeen: new Date() })
-        .where(eq(schema.mpPlayers.id, args.playerId));
+      const { worldRow, playerRow } = await authMpPlayer(ctx, args.worldId, args.playerId, args.token);
+      const now = Date.now();
+      if (now - playerRow.lastSeen.getTime() >= 30_000) {
+        await db
+          .update(schema.mpPlayers)
+          .set({ lastSeen: new Date(now) })
+          .where(eq(schema.mpPlayers.id, args.playerId));
+      }
+      const version = await mpPayloadVersion(ctx, worldRow, args.playerId);
+      if (args.knownVersion && args.knownVersion === version) {
+        const players = await loadMpPlayers(ctx, worldRow.id);
+        return {
+          worldId: worldRow.id,
+          code: worldRow.code,
+          closed: worldRow.closed === 1,
+          isHost: players[0]?.row.id === args.playerId,
+          version,
+          unchanged: true,
+          worldJson: "",
+          players: [],
+        };
+      }
       return await mpPayload(ctx, worldRow, args.playerId, false);
     },
   }),
@@ -961,8 +1022,16 @@ export const Actions = {
         !args.deadAdd?.length &&
         !args.voteCreate &&
         !args.voteCast &&
+        !args.voteClose &&
         !args.groupContribute &&
-        !args.warContribute;
+        !args.warContribute &&
+        !args.factionDeltas &&
+        !args.bondDelta &&
+        !args.noteAdd &&
+        !args.shelterSet &&
+        !args.bellJoin &&
+        !args.hostGathering &&
+        !args.joinGathering;
       if ((worldRow.closed || world.ended) && !isQuietSync) {
         throw new Error("This world has ended — its chronicle is an archive now, and no new deeds are written in it.");
       }
@@ -1016,7 +1085,18 @@ export const Actions = {
           meStored.state.seenChronicle,
           args.seenChronicle ?? sent.seenChronicle,
         ),
+        // Lifetime coin is server-kept: stored totals are the book;
+        // only this act's gross shop flow rides in from the client.
+        goldStats: {
+          earned: meStored.state.goldStats?.earned ?? 0,
+          spent: meStored.state.goldStats?.spent ?? 0,
+          baseline: meStored.state.goldStats?.baseline ?? meStored.state.gold,
+          ...(sent.goldStats?.flowEarned ? { flowEarned: sent.goldStats.flowEarned } : {}),
+          ...(sent.goldStats?.flowSpent ? { flowSpent: sent.goldStats.flowSpent } : {}),
+        },
       };
+      const storedGold = meStored.state.gold;
+      const storedHealth = meStored.state.health;
       const myName = meStored.row.name;
       const byId = new Map(players.map((p) => [p.row.id, p]));
       // Seat my updated state in the roster now, so vote resolutions,
@@ -1028,7 +1108,10 @@ export const Actions = {
         for (const [f, d] of Object.entries(args.factionDeltas)) {
           if ((FACTION_IDS as readonly string[]).includes(f) && d) {
             const key = f as MpFaction;
-            world.factions[key] = clamp(world.factions[key] + d, 0, 100);
+            // One deed moves a house a little, never a landslide:
+            // legitimate deltas are single digits.
+            const applied = clamp(Math.round(d), -6, 6);
+            world.factions[key] = clamp(world.factions[key] + applied, 0, 100);
           }
         }
       }
@@ -1057,7 +1140,8 @@ export const Actions = {
         const other = byId.get(args.bondDelta.otherId);
         if (other && !other.state.removed) {
           const key = bondKey(args.playerId, args.bondDelta.otherId);
-          world.bonds[key] = clamp((world.bonds[key] ?? 0) + args.bondDelta.delta, -100, 100);
+          const appliedBond = clamp(Math.round(args.bondDelta.delta), -10, 10);
+          world.bonds[key] = clamp((world.bonds[key] ?? 0) + appliedBond, -100, 100);
         }
       }
       if (args.shelterSet) {
@@ -1111,6 +1195,17 @@ export const Actions = {
       if (args.groupContribute && world.groupEvent && !world.groupEvent.done) {
         const ev = world.groupEvent;
         const amount = args.groupContribute.amount;
+        // Gold contributions are paid, verified: the client deducts
+        // locally; any shortfall against the stored purse is taken
+        // here, so a contribution can never be free.
+        if (ev.unit === "gold") {
+          const paidAlready = Math.max(0, storedGold - sent.gold);
+          const shortfall = amount - paidAlready;
+          if (shortfall > 0) {
+            if (myState.gold < shortfall) throw new Error("Your purse can't cover that contribution.");
+            myState.gold -= shortfall;
+          }
+        }
         ev.contributions[String(args.playerId)] =
           (ev.contributions[String(args.playerId)] ?? 0) + amount;
         if (ev.kind === "race") {
@@ -1159,6 +1254,13 @@ export const Actions = {
       }
 
       if (args.warContribute && world.war) {
+        // War effort is paid in blood, verified the same way: the
+        // client wounds locally; any shortfall lands here.
+        const bloodPaid = Math.max(0, storedHealth - sent.health);
+        const bloodDue = args.warContribute.amount * 2;
+        if (bloodPaid < bloodDue) {
+          myState.health = Math.max(1, myState.health - (bloodDue - bloodPaid));
+        }
         world.war.contributions[String(args.playerId)] =
           (world.war.contributions[String(args.playerId)] ?? 0) +
           args.warContribute.amount;
@@ -1170,7 +1272,7 @@ export const Actions = {
       // actually around has lived their share of it. Absent Wardens
       // are settled gently at dawn — they rest safely and are never
       // punished for being away.
-      if (args.countAction && !world.ended) {
+      if ((args.countAction || args.factionDeltas || args.bondDelta) && !world.ended) {
         world.dayActions[String(args.playerId)] =
           (world.dayActions[String(args.playerId)] ?? 0) + 1;
         const now = Date.now();
@@ -1194,6 +1296,7 @@ export const Actions = {
       // parent's death (this Warden died and their child took the
       // seat mid-world), the world records it before the save.
       noteMpSuccession(world, sent, meStored.row.name);
+      await assertMpWorldFresh(ctx, args.worldId, world);
       await saveMpPlayers(ctx, players);
       await saveMpWorld(ctx, args.worldId, world);
       await db
@@ -1253,6 +1356,7 @@ export const Actions = {
         `Warden ${me.row.name} gave Warden ${other.row.name} ${giftText}. The harbor notices generosity — and prices it.`);
       const key = bondKey(args.playerId, args.toPlayerId);
       world.bonds[key] = clamp((world.bonds[key] ?? 0) + 2, -100, 100);
+      await assertMpWorldFresh(ctx, args.worldId, world);
       await saveMpPlayers(ctx, players);
       await saveMpWorld(ctx, args.worldId, world);
       return { ok: true as const };
@@ -1437,6 +1541,7 @@ export const Actions = {
           `The host set the common table's tongue to ${level}: ${level === "relaxed" ? "only slurs are screened now" : level === "strict" ? "the filter screens hard, and marks what it touches" : "the common profanity and every slur are screened, and marked"}. The table heard the rule change from the host's own mouth.`);
       }
       void hostName;
+      await assertMpWorldFresh(ctx, args.worldId, world);
       await saveMpPlayers(ctx, players);
       await saveMpWorld(ctx, args.worldId, world);
       return newCode ? { ok: true as const, code: newCode } : { ok: true as const };
@@ -1598,20 +1703,25 @@ export const Actions = {
       } else if (args.op === "postBounty") {
         const reward = Math.floor(args.reward);
         if (reward < 10 || reward > 200) throw new Error("The board takes prices from 10 to 200 gold.");
-        if (me.state.gold < reward) throw new Error("The board holds the price in escrow — your purse can't cover it.");
+        const aliveBonus = Math.floor(reward / 2);
+        const escrowTotal = reward + aliveBonus;
+        if (board.bounties.filter((b) => b.status === "open").length >= 12)
+          throw new Error("The bounty book is full — twelve prices stand open. Let one settle before nailing another.");
+        if (me.state.gold < escrowTotal)
+          throw new Error(`The board holds the price AND the alive bonus in escrow — ${escrowTotal} gold in all. Your purse can't cover it.`);
         const isPlayerTarget = args.targetId.startsWith("player:");
         if (isPlayerTarget) {
           if (!world.rules?.pvp) throw new Error("This world's law does not allow prices on Wardens. The board refuses the nail.");
           const target = players.find((p) => `player:${p.row.id}` === args.targetId);
           if (!target || target.row.id === args.playerId) throw new Error("That price has no lawful target.");
           if (board.bounties.some((b) => b.status === "open" && b.targetId === args.targetId)) throw new Error("A price already stands on that Warden.");
-          me.state.gold -= reward;
+          me.state.gold -= escrowTotal;
           board.bounties.push({
             id: `b33_${world.day}_${board.seq}_${board.bounties.length + 1}`,
             targetId: args.targetId,
             targetName: target.row.name,
             reward,
-            aliveBonus: Math.floor(reward / 2),
+            aliveBonus,
             postedBy: myName,
             posterId: args.playerId,
             status: "open",
@@ -1623,13 +1733,13 @@ export const Actions = {
             throw new Error("The board takes no price on that soul.");
           if (world.dead.includes(args.targetId)) throw new Error("That soul is on the memorial roll. The board posts no prices on the dead.");
           if (board.bounties.some((b) => b.status === "open" && b.targetId === args.targetId)) throw new Error("A price already stands on that soul.");
-          me.state.gold -= reward;
+          me.state.gold -= escrowTotal;
           board.bounties.push({
             id: `b33_${world.day}_${board.seq}_${board.bounties.length + 1}`,
             targetId: args.targetId,
             targetName: npcName(args.targetId),
             reward,
-            aliveBonus: Math.floor(reward / 2),
+            aliveBonus,
             postedBy: myName,
             posterId: args.playerId,
             status: "open",
@@ -1641,6 +1751,11 @@ export const Actions = {
         const bounty = board.bounties.find((b) => b.id === args.bountyId);
         if (!bounty || bounty.status !== "open") throw new Error("That price no longer stands.");
         if (bounty.posterId === args.playerId) throw new Error("The board does not let a poster claim their own price.");
+        const claimFlags = Array.isArray(me.state.flags) ? (me.state.flags as string[]) : [];
+        const claimsToday = claimFlags.filter((f) => f.startsWith(`mpclaim_d${world.day}_${bounty.id}_`)).length;
+        if (claimsToday >= 2)
+          throw new Error("Two hunts on that price today is the board's limit — the quarry is warned and the streets are watched. Tomorrow the trail cools.");
+        me.state.flags = [...claimFlags, `mpclaim_d${world.day}_${bounty.id}_${claimsToday}`];
         const isPlayerTarget = bounty.targetId.startsWith("player:");
         if (isPlayerTarget) {
           const target = players.find((p) => `player:${p.row.id}` === bounty.targetId);
@@ -1651,6 +1766,11 @@ export const Actions = {
             bounty.status = "claimed";
             const payout = bounty.reward + (args.mode === "alive" ? bounty.aliveBonus : 0);
             me.state.gold += payout;
+            if (args.mode === "dead" && bounty.aliveBonus > 0) {
+              const poster = players.find((x) => x.row.id === bounty.posterId);
+              if (poster && !poster.state.removed) poster.state.gold += bounty.aliveBonus;
+              else world.treasury = (world.treasury ?? 0) + bounty.aliveBonus;
+            }
             target.state.heat = Math.min(100, target.state.heat + 10);
             target.state.gold = Math.max(0, target.state.gold - Math.floor(bounty.reward / 2));
             note = `Claimed (rolled ${roll} against ${chance}% — your Power against theirs): ${payout} gold out of the board's escrow. Warden ${target.row.name} is taken ${args.mode === "alive" ? "alive, to the Watch's courtesy" : "in, hard"} — their heat rises and the board seizes half the price's weight from their purse toward the harbor's costs.`;
@@ -1668,6 +1788,11 @@ export const Actions = {
             bounty.status = "claimed";
             const payout = bounty.reward + (args.mode === "alive" ? bounty.aliveBonus : 0);
             me.state.gold += payout;
+            if (args.mode === "dead" && bounty.aliveBonus > 0) {
+              const poster = players.find((x) => x.row.id === bounty.posterId);
+              if (poster && !poster.state.removed) poster.state.gold += bounty.aliveBonus;
+              else world.treasury = (world.treasury ?? 0) + bounty.aliveBonus;
+            }
             if (args.mode === "dead" && !world.dead.includes(bounty.targetId)) {
               world.dead.push(bounty.targetId);
               world.deaths.push({ npc: bounty.targetId, day: world.day, cause: "taken by a bounty hunter off the shared board", by: myName });
@@ -1714,6 +1839,7 @@ export const Actions = {
         r33.hellAttempts = Math.floor(r33.hellAttempts ?? 0) + 1;
         if (roll <= pct) {
           r33.hellStage = stage + 1;
+          r33.hellAttempts = 0;
           note = stage + 1 >= 7
             ? `Stage ${stage + 1} of seven — PASSED (rolled ${roll} against ${pct}%). That is the seventh. The drowned country lets go of what has climbed all seven: the road back to true life stands open, and it is yours from this panel.`
             : `Stage ${stage + 1} of seven — PASSED (rolled ${roll} against ${pct}%). The drowned country keeps what fails. It also, grudgingly, keeps its bargains.`;
@@ -1721,7 +1847,8 @@ export const Actions = {
             chronPush(world, myName, "deed", `🌊 Warden ${myName} has passed all seven stages of the Undertide in the shared drowned country. What returns will return titled.`);
           }
         } else {
-          note = `Stage ${stage + 1} of seven — FAILED (rolled ${roll} against ${pct}%). The stage stands open for another attempt. The dead have nothing but time, which is exactly the punishment and exactly the mercy.`;
+          me.state.karma = Math.max(-100, me.state.karma - 1);
+          note = `Stage ${stage + 1} of seven — FAILED (rolled ${roll} against ${pct}%). The stage stands open for another attempt, but failure is weighed here: karma slips a point (now ${me.state.karma}), and the harder stages will read it.`;
         }
       } else if (args.op === "returnGhost") {
         if (!r33.inHell || Math.floor(r33.hellStage ?? 0) < 7) throw new Error("The road back opens only past the seventh stage. It has not opened.");
@@ -1807,7 +1934,11 @@ export const Actions = {
             status: "open" as const,
             takenBy: "",
           },
-        ].slice(-20);
+        ];
+        world.trades = [
+          ...world.trades.filter((x) => x.status === "open"),
+          ...world.trades.filter((x) => x.status !== "open").slice(-14),
+        ];
         const giveText = [
           args.giveGold > 0 ? `${args.giveGold} gold` : "",
           args.giveItemId && args.giveQty > 0 ? `${args.giveQty} × ${args.giveItemName || args.giveItemId}` : "",
@@ -1843,6 +1974,7 @@ export const Actions = {
             trade.status = "cancelled";
             chronPush(world, "The Harbor", "trade",
               `A trade between ${trade.fromName} and ${me.row.name} falls through — the goods on one side were no longer there to give. Fen's first rule: an offer is only as real as what's still in the bag.`);
+            await assertMpWorldFresh(ctx, args.worldId, world);
             await saveMpPlayers(ctx, players);
             await saveMpWorld(ctx, args.worldId, world);
             throw new Error("That trade fell through — the offered goods are no longer there to give.");
@@ -1869,6 +2001,7 @@ export const Actions = {
             `⚖ Trade settled: Warden ${trade.fromName} and Warden ${me.row.name} exchange goods on the board, both sides confirmed, in front of the whole harbor. Fair dealing, witnessed, is a reputation that spends.`);
         }
       }
+      await assertMpWorldFresh(ctx, args.worldId, world);
       await saveMpPlayers(ctx, players);
       await saveMpWorld(ctx, args.worldId, world);
       return { ok: true as const };
@@ -1917,6 +2050,7 @@ export const Actions = {
       world.bonds[key] = clamp((world.bonds[key] ?? 0) + 5, -100, 100);
       chronPush(world, me.row.name, "bail",
         `⚖ Warden ${me.row.name} posts ${bail} gold and walks Warden ${target.row.name} out of the Salt Cells. Owing someone your freedom is the harbor's heaviest currency, and now it has two names on it.`);
+      await assertMpWorldFresh(ctx, args.worldId, world);
       await saveMpPlayers(ctx, players);
       await saveMpWorld(ctx, args.worldId, world);
       return { ok: true as const };
@@ -1951,6 +2085,7 @@ export const Actions = {
       world.jailed31 = world.jailed31 ?? {};
       const myName = me.row.name;
       const finish = async (note: string): Promise<{ ok: true; note: string }> => {
+        await assertMpWorldFresh(ctx, args.worldId, world);
         await saveMpPlayers(ctx, players);
         await saveMpWorld(ctx, args.worldId, world);
         return { ok: true as const, note };
@@ -1998,6 +2133,8 @@ export const Actions = {
           throw new Error("A case already hangs on them. One frame at a time — the harbor's arithmetic, not mercy.");
         const mineOpen = world.frames31.filter((c) => c.framerId === args.playerId && (c.status === "open" || c.status === "convicted")).length;
         if (mineOpen >= 2) throw new Error("Two live frames is the limit — more than that and the pattern itself becomes the evidence.");
+        if (world.frames31.filter((c) => c.status === "open" || c.status === "convicted").length >= 16)
+          throw new Error("The framing book is full — sixteen live cases. Let one settle before planting another.");
         if (me.state.gold < method.gold) throw new Error(`${method.name} costs ${method.gold} gold. You hold ${me.state.gold}.`);
         me.state.gold -= method.gold;
         me.state.karma = clamp(me.state.karma - 7, -100, 100);
@@ -2192,6 +2329,7 @@ export const Actions = {
       if (args.targetPlayerId !== args.playerId) world.bonds[key] = clamp((world.bonds[key] ?? 0) + 6, -100, 100);
       chronPush(world, me.row.name, "ransom",
         `💰 Warden ${me.row.name} paid ${ransom} gold${args.source === "treasury" ? " from the crew treasury" : ""} and walked Warden ${target.row.name} out of the Ledger's keeping — upright, unhurried, and remembered. This crew pays. The harbor has priced that in, in both directions.`);
+      await assertMpWorldFresh(ctx, args.worldId, world);
       await saveMpPlayers(ctx, players);
       await saveMpWorld(ctx, args.worldId, world);
       return { ok: true as const, paid: ransom };
@@ -2232,6 +2370,7 @@ export const Actions = {
         me.state.rescuePrepDay = world.day;
         chronPush(world, me.row.name, "rescue",
           `Warden ${me.row.name} has gone quiet in the lanes around the Ledger's held ground — watching rotations, counting doors. The harbor knows a casing when it smells one. The strike can come from the next dawn on.`);
+        await assertMpWorldFresh(ctx, args.worldId, world);
         await saveMpPlayers(ctx, players);
         await saveMpWorld(ctx, args.worldId, world);
         return { ok: true as const, outcome: `Cased. You hold the held ground in your head entire: the rotation, the kitchen door, the hour the lamps go down. The strike can come from tomorrow's dawn — rescues, like heists, are two-day work, and the day between is what makes them arithmetic instead of luck.`, freed: false };
@@ -2263,6 +2402,10 @@ export const Actions = {
       } else {
         const prepDay = me.state.rescuePrepDay ?? -99;
         if (prepDay >= world.day) throw new Error("The strike needs its prep day behind it — case the held ground first (prep), then strike from the next dawn. Rushed rescues are how crews bury two Wardens.");
+        // The prep is spent by the strike, win or lose: the held
+        // ground changes its rotations after an attempt, so the
+        // next strike needs fresh casing on a fresh day.
+        me.state.rescuePrepDay = world.day;
         const atk = Math.max(myCombat.melee, myCombat.shot) + me.state.health / 10 + 12 + Math.random() * 24;
         const def = 66 + Math.random() * 20;
         if (atk > def) {
@@ -2286,6 +2429,7 @@ export const Actions = {
             `Warden ${me.row.name} struck at the Ledger's held ground for Warden ${target.row.name} and was turned back, bleeding. The captors have shortened the clock and raised their price. Captors learn. So do crews. That race is the whole game now.`);
         }
       }
+      await assertMpWorldFresh(ctx, args.worldId, world);
       await saveMpPlayers(ctx, players);
       await saveMpWorld(ctx, args.worldId, world);
       return { ok: true as const, outcome, freed };
@@ -2361,6 +2505,7 @@ export const Actions = {
         chronPush(world, me.row.name, "raid",
           `Warden ${me.row.name} tried ${target.row.name}'s door in the night and was turned back${warded ? " by a burning ward" : ""}, bleeding. The harbor files it under arithmetic.`);
       }
+      await assertMpWorldFresh(ctx, args.worldId, world);
       await saveMpPlayers(ctx, players);
       await saveMpWorld(ctx, args.worldId, world);
       return { ok: true as const, outcome, loot };
@@ -2393,6 +2538,7 @@ export const Actions = {
       me.state.baseWardUntil = until;
       chronPush(world, me.row.name, "ward",
         `🛡 Warden ${me.row.name} lit a ward on their base — ${tier.days} more dawns of quiet, bought and paid for. Raiders will do the arithmetic and mostly go elsewhere.`);
+      await assertMpWorldFresh(ctx, args.worldId, world);
       await saveMpPlayers(ctx, players);
       await saveMpWorld(ctx, args.worldId, world);
       return { ok: true as const, untilDay: until };
@@ -2434,6 +2580,7 @@ export const Actions = {
       ];
       chronPush(world, me.row.name, "duel",
         `🎲 Warden ${me.row.name} puts ${args.amount} gold on ${args.side === "from" ? duel.fromName : duel.toName} in the coming duel. The book takes it, and the harbor leans in.`);
+      await assertMpWorldFresh(ctx, args.worldId, world);
       await saveMpPlayers(ctx, players);
       await saveMpWorld(ctx, args.worldId, world);
       return { ok: true as const };
@@ -2495,11 +2642,13 @@ export const Actions = {
           chronPush(world, me.row.name, "treasury",
             `Warden ${target.row.name} is stood down as a treasury officer of ${world.groupName || world.name}. The keys change hands in the open.`);
         } else {
-          world.officers = [...world.officers, args.targetId].slice(0, 4);
+          if (world.officers.length >= 4) throw new Error("Four officers hold keys already. Stand one down before naming another — the chest keeps a short list on purpose.");
+          world.officers = [...world.officers, args.targetId];
           chronPush(world, me.row.name, "treasury",
             `🔑 Warden ${target.row.name} is named a treasury officer of ${world.groupName || world.name} — trusted to draw from the crew chest, in the open, where the chronicle can see.`);
         }
       }
+      await assertMpWorldFresh(ctx, args.worldId, world);
       await saveMpPlayers(ctx, players);
       await saveMpWorld(ctx, args.worldId, world);
       return { ok: true as const, treasury: world.treasury };
@@ -2534,6 +2683,7 @@ export const Actions = {
         const price = args.price ?? 0;
         const qty = args.qty ?? 1;
         if (!itemId || price < 1) throw new Error("Name the goods and a price.");
+        if (world.shops.length >= 40) throw new Error("The market's stalls are full — forty stands and no room for another. Buy, or wait for a stall to come down.");
         if ((me.state.inventory[itemId] ?? 0) < qty) throw new Error("You don't carry that many to sell.");
         const left = (me.state.inventory[itemId] ?? 0) - qty;
         if (left <= 0) delete me.state.inventory[itemId];
@@ -2542,7 +2692,7 @@ export const Actions = {
         world.shops = [
           ...world.shops,
           { id: makeToken().slice(0, 10), ownerId: args.playerId, ownerName: me.row.name, itemId, itemName, price, qty, day: world.day },
-        ].slice(0, 40);
+        ];
         chronPush(world, me.row.name, "shop",
           `🏪 Warden ${me.row.name} opens a stall: ${qty} × ${itemName} at ${price} gold each. The market makes room the way it does for anyone with goods and a price.`);
       } else if (args.op === "buy") {
@@ -2568,6 +2718,7 @@ export const Actions = {
         chronPush(world, me.row.name, "shop",
           `Warden ${me.row.name} takes their stall down and carries ${shop.qty} × ${shop.itemName} home. The market closes over the space like water.`);
       }
+      await assertMpWorldFresh(ctx, args.worldId, world);
       await saveMpPlayers(ctx, players);
       await saveMpWorld(ctx, args.worldId, world);
       return { ok: true as const };
@@ -2771,7 +2922,12 @@ export const Actions = {
         preset: string;
       }[] = [];
       for (const row of rows) {
-        const world = parseMpWorld(row.state);
+        let world: MpWorldState;
+        try {
+          world = parseMpWorld(row.state);
+        } catch {
+          continue; // a quarantined world never bricks the list
+        }
         if (world.visibility !== "open" || world.ended) continue;
         const players = await loadMpPlayers(ctx, row.id);
         const seats = players.filter((p) => !p.state.removed).length;
@@ -2910,6 +3066,9 @@ export const Actions = {
         if (world.duels.some((d) => d.status === "open" && d.fromId === args.playerId)) {
           throw new Error("One open challenge at a time. The harbor is watching the first one.");
         }
+        if (world.duels.filter((d) => d.status === "open").length >= 8) {
+          throw new Error("The circle is full — eight challenges stand open. Let one settle before chalking another.");
+        }
         world.duels = [
           ...world.duels,
           {
@@ -2925,7 +3084,11 @@ export const Actions = {
             status: "open" as const,
             result: "",
           },
-        ].slice(-20);
+        ];
+        world.duels = [
+          ...world.duels.filter((d) => d.status === "open"),
+          ...world.duels.filter((d) => d.status !== "open").slice(-12),
+        ];
         const stakeText = [
           args.stakeGold > 0 ? `${args.stakeGold} gold` : "",
           args.stakeItemId ? `the ${args.stakeItemName || args.stakeItemId}` : "",
@@ -2961,6 +3124,7 @@ export const Actions = {
             duel.result = "The stakes were no longer there to fight over.";
             chronPush(world, "The Harbor", "duel",
               `The duel between ${duel.fromName} and ${duel.toName} fizzles before a blade is drawn — the stakes had already walked away. The harbor hates an unfinished story, but it hates a forged purse more.`);
+            await assertMpWorldFresh(ctx, args.worldId, world);
             await saveMpPlayers(ctx, players);
             await saveMpWorld(ctx, args.worldId, world);
             return { ok: true as const };
@@ -3045,6 +3209,7 @@ export const Actions = {
           settleDuelBets(world, players, duel, iWin ? "to" : "from");
         }
       }
+      await assertMpWorldFresh(ctx, args.worldId, world);
       await saveMpPlayers(ctx, players);
       await saveMpWorld(ctx, args.worldId, world);
       return { ok: true as const };
@@ -3345,6 +3510,9 @@ interface MpWar {
 }
 
 interface MpWorldState {
+  /** Monotonic write sequence: a save built on an older sequence
+   *  than the stored world is refused, never silently merged. */
+  seq?: number;
   name: string;
   groupName: string;
   /** Round eleven: this world's harbor seed and the opening mood it
@@ -3712,6 +3880,13 @@ interface MpPlayerState {
   wealth: number;
   health: number;
   gold: number;
+  goldStats?: {
+    earned: number;
+    spent: number;
+    baseline: number;
+    flowEarned?: number;
+    flowSpent?: number;
+  };
   heat: number;
   relationships: Record<string, number>;
   inventory: Record<string, number>;
@@ -3819,7 +3994,7 @@ const NPC_NAMES: Record<string, string> = {
   sef: "Sef Auric",
   runa: "Runa Halloway",
 };
-const npcName = (id: string) => NPC_NAMES[id] ?? id;
+const npcName = (id: string) => (id === "cassian" ? "the quiet man" : (NPC_NAMES[id] ?? id));
 
 const CODE_ALPHABET = "ABCDEFGHJKMNPQRSTUVWXYZ23456789";
 function makeJoinCode(): string {
@@ -3993,22 +4168,83 @@ function settleDuelBets(world: MpWorldState, players: MpPlayerEntry[], duel: MpD
 
 function parseMpWorld(json: string): MpWorldState {
   const base = initialMpWorld("Shared Vesskar", "", 6);
+  let p: Partial<MpWorldState>;
   try {
-    const p = JSON.parse(json) as Partial<MpWorldState>;
-    if (!p || typeof p !== "object") return base;
+    const parsed: unknown = JSON.parse(json);
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      throw new Error("shape");
+    }
+    p = parsed as Partial<MpWorldState>;
+  } catch {
+    // A world that doesn't read is quarantined by refusal: the
+    // action fails, the stored row is never overwritten with a
+    // fresh world, and the shared history survives for repair.
+    console.error("[heal-mp] world-quarantine");
+    throw new Error("This shared world's record doesn't read. Nothing was changed — try again, or ask the host to check the world.");
+  }
+  const finN = (v: unknown, fb: number) =>
+    typeof v === "number" && Number.isFinite(v) ? v : fb;
+  const factions = { ...base.factions };
+  if (p.factions && typeof p.factions === "object") {
+    for (const f of FACTION_IDS) {
+      factions[f] = clamp(finN(p.factions[f], base.factions[f]), 0, 100);
+    }
+  }
+  // Escrow-bearing lists keep their open entries first: a cap may
+  // trim history, never a live stake.
+  const keepOpen = <T extends { status?: string }>(list: T[] | undefined, cap: number): T[] => {
+    if (!Array.isArray(list)) return [];
+    const open = list.filter((x) => x && x.status === "open");
+    const closed = list.filter((x) => x && x.status !== "open");
+    return [...open, ...closed.slice(-Math.max(0, cap - open.length))];
+  };
+  {
     return {
       ...base,
       ...p,
-      factions: { ...base.factions, ...(p.factions ?? {}) },
-      dead: Array.isArray(p.dead) ? p.dead : [],
-      deaths: Array.isArray(p.deaths) ? p.deaths : [],
-      chronicle: Array.isArray(p.chronicle) ? p.chronicle : [],
-      dayActions: p.dayActions && typeof p.dayActions === "object" ? p.dayActions : {},
-      votes: Array.isArray(p.votes) ? p.votes : [],
-      notes: Array.isArray(p.notes) ? p.notes : [],
-      bonds: p.bonds && typeof p.bonds === "object" ? p.bonds : {},
+      seq: Math.max(0, Math.floor(finN(p.seq, 0))),
+      name: typeof p.name === "string" && p.name ? p.name.slice(0, 80) : base.name,
+      groupName: typeof p.groupName === "string" ? p.groupName.slice(0, 60) : "",
+      seed: typeof p.seed === "string" ? p.seed.slice(0, 24) : "",
+      day: Math.max(1, Math.floor(finN(p.day, 1))),
+      paceQuota: Math.min(12, Math.max(3, Math.floor(finN(p.paceQuota, 6)))),
+      factions,
+      dead: Array.isArray(p.dead)
+        ? [...new Set(p.dead.filter((d): d is string => (NPC_IDS as readonly string[]).includes(d as string)))]
+        : [],
+      deaths: Array.isArray(p.deaths)
+        ? p.deaths.filter((d) => d && typeof d === "object" && typeof d.npc === "string").slice(-40)
+        : [],
+      chronicle: Array.isArray(p.chronicle)
+        ? p.chronicle
+            .filter((c) => c && typeof c === "object" && typeof c.text === "string")
+            .slice(-300)
+        : [],
+      dayActions:
+        p.dayActions && typeof p.dayActions === "object"
+          ? Object.fromEntries(
+              Object.entries(p.dayActions).filter((e) => typeof e[1] === "number" && Number.isFinite(e[1])),
+            )
+          : {},
+      votes: Array.isArray(p.votes)
+        ? p.votes.filter((v) => v && typeof v === "object" && typeof v.id === "string").slice(-12)
+        : [],
+      notes: Array.isArray(p.notes)
+        ? p.notes.filter((n) => n && typeof n === "object" && typeof n.text === "string").slice(-60)
+        : [],
+      bonds:
+        p.bonds && typeof p.bonds === "object"
+          ? Object.fromEntries(
+              Object.entries(p.bonds)
+                .filter((e) => typeof e[1] === "number" && Number.isFinite(e[1]))
+                .map(([k, v]) => [k, clamp(v as number, -100, 100)]),
+            )
+          : {},
       shelter: p.shelter && typeof p.shelter === "object" ? p.shelter : {},
-      groupEvent: p.groupEvent ?? null,
+      groupEvent:
+        p.groupEvent && typeof p.groupEvent === "object" && typeof p.groupEvent.id === "string"
+          ? p.groupEvent
+          : null,
       bell:
         p.bell && typeof p.bell === "object" && typeof p.bell.day === "number"
           ? {
@@ -4030,34 +4266,46 @@ function parseMpWorld(json: string): MpWorldState {
                 : [],
             }
           : null,
-      ended: p.ended ?? null,
-      trades: Array.isArray(p.trades) ? p.trades.slice(-20) : [],
-      chat: Array.isArray(p.chat) ? p.chat.slice(-120) : [],
-      duels: Array.isArray(p.duels) ? p.duels.slice(-20) : [],
-      war: p.war && typeof p.war === "object" ? p.war : null,
+      ended:
+        p.ended && typeof p.ended === "object" && typeof p.ended.title === "string"
+          ? p.ended
+          : null,
+      trades: keepOpen(p.trades, 20),
+      chat: Array.isArray(p.chat)
+        ? p.chat.filter((c) => c && typeof c === "object" && typeof c.text === "string").slice(-120)
+        : [],
+      duels: keepOpen(p.duels, 20),
+      war: p.war && typeof p.war === "object" && typeof p.war.faction === "string" ? p.war : null,
       control: p.control && typeof p.control === "object" ? p.control : {},
       rules: p.rules && typeof p.rules === "object"
         ? { pvp: p.rules.pvp !== false, hardcore: p.rules.hardcore === true, preset: typeof p.rules.preset === "string" ? p.rules.preset : "open" }
         : base.rules,
       treasury: typeof p.treasury === "number" && Number.isFinite(p.treasury) ? Math.max(0, Math.floor(p.treasury)) : 0,
       treasuryLog: Array.isArray(p.treasuryLog) ? p.treasuryLog.slice(-30) : [],
-      officers: Array.isArray(p.officers) ? p.officers.filter((x): x is number => typeof x === "number") : [],
+      officers: Array.isArray(p.officers)
+        ? [...new Set(p.officers.filter((x): x is number => typeof x === "number" && Number.isFinite(x)))].slice(0, 4)
+        : [],
       titles: p.titles && typeof p.titles === "object" ? p.titles : {},
-      shops: Array.isArray(p.shops) ? p.shops.slice(0, 40) : [],
+      shops: Array.isArray(p.shops)
+        ? p.shops.filter((s) => s && typeof s === "object" && typeof s.id === "string").slice(0, 40)
+        : [],
       visibility: p.visibility === "open" ? "open" : "code",
       strictness:
         p.strictness === "relaxed" || p.strictness === "strict"
           ? p.strictness
           : "standard",
-      muted: Array.isArray(p.muted) ? p.muted.filter((x): x is number => typeof x === "number") : [],
+      muted: Array.isArray(p.muted)
+        ? [...new Set(p.muted.filter((x): x is number => typeof x === "number" && Number.isFinite(x)))]
+        : [],
       bannedNames: Array.isArray(p.bannedNames) ? p.bannedNames.filter((x): x is string => typeof x === "string").slice(0, 40) : [],
       reports: Array.isArray(p.reports) ? p.reports.slice(-40) : [],
       feedback: Array.isArray(p.feedback) ? p.feedback.slice(-40) : [],
-      frames31: Array.isArray(p.frames31)
-        ? p.frames31
-            .filter((c): c is MpFrameCase => !!c && typeof c === "object" && typeof c.id === "string")
-            .slice(-24)
-        : [],
+      frames31: keepOpen(
+        Array.isArray(p.frames31)
+          ? p.frames31.filter((c): c is MpFrameCase => !!c && typeof c === "object" && typeof c.id === "string")
+          : [],
+        24,
+      ),
       jailed31:
         p.jailed31 && typeof p.jailed31 === "object"
           ? Object.fromEntries(
@@ -4074,11 +4322,12 @@ function parseMpWorld(json: string): MpWorldState {
                     .filter((g): g is NonNullable<MpWorldState["board33"]>["gigs"][number] => !!g && typeof g === "object" && typeof g.id === "string")
                     .slice(0, 12)
                 : [],
-              bounties: Array.isArray(p.board33.bounties)
-                ? p.board33.bounties
-                    .filter((b): b is NonNullable<MpWorldState["board33"]>["bounties"][number] => !!b && typeof b === "object" && typeof b.id === "string")
-                    .slice(0, 16)
-                : [],
+              bounties: keepOpen(
+                Array.isArray(p.board33.bounties)
+                  ? p.board33.bounties.filter((b): b is NonNullable<MpWorldState["board33"]>["bounties"][number] => !!b && typeof b === "object" && typeof b.id === "string")
+                  : [],
+                16,
+              ),
               event:
                 p.board33.event && typeof p.board33.event === "object" && typeof p.board33.event.id === "string"
                   ? p.board33.event
@@ -4086,8 +4335,6 @@ function parseMpWorld(json: string): MpWorldState {
             }
           : null,
     };
-  } catch {
-    return base;
   }
 }
 
@@ -4102,26 +4349,70 @@ function parsePlayerState(json: string): MpPlayerState {
     throw new Error("That Warden's record doesn't read. Try again.");
   }
   const num = (v: unknown, d: number) => (typeof v === "number" && Number.isFinite(v) ? v : d);
+  const cleanCounts = (v: unknown): Record<string, number> => {
+    if (!v || typeof v !== "object" || Array.isArray(v)) return {};
+    const out: Record<string, number> = {};
+    for (const [k, val] of Object.entries(v as Record<string, unknown>)) {
+      if (k === "__proto__" || k === "constructor" || k === "prototype") continue;
+      if (typeof val === "number" && Number.isFinite(val) && val > 0) {
+        out[k.slice(0, 60)] = Math.min(9999, Math.floor(val));
+      }
+    }
+    return out;
+  };
+  const relationships: Record<string, number> = {};
+  if (p.relationships && typeof p.relationships === "object" && !Array.isArray(p.relationships)) {
+    for (const id of NPC_IDS) {
+      const v = (p.relationships as Record<string, unknown>)[id];
+      if (typeof v === "number" && Number.isFinite(v)) relationships[id] = clamp(v, -100, 100);
+    }
+  }
+  const gold = Math.min(1_000_000, Math.max(0, Math.floor(num(p.gold, 40))));
+  const rawGoldStats =
+    p.goldStats && typeof p.goldStats === "object" && !Array.isArray(p.goldStats)
+      ? (p.goldStats as Record<string, unknown>)
+      : null;
+  const goldStats = rawGoldStats
+    ? {
+        earned: Math.min(100_000_000, Math.max(0, Math.floor(num(rawGoldStats.earned, 0)))),
+        spent: Math.min(100_000_000, Math.max(0, Math.floor(num(rawGoldStats.spent, 0)))),
+        baseline: Math.min(100_000_000, Math.max(-100_000_000, Math.floor(num(rawGoldStats.baseline, gold)))),
+        ...(typeof rawGoldStats.flowEarned === "number" && rawGoldStats.flowEarned > 0
+          ? { flowEarned: Math.min(5_000, Math.floor(rawGoldStats.flowEarned)) }
+          : {}),
+        ...(typeof rawGoldStats.flowSpent === "number" && rawGoldStats.flowSpent > 0
+          ? { flowSpent: Math.min(5_000, Math.floor(rawGoldStats.flowSpent)) }
+          : {}),
+      }
+    : { earned: 0, spent: 0, baseline: gold };
   return {
     ...(p as MpPlayerState),
     wardenName: String(p.wardenName).slice(0, 40),
-    reputation: num(p.reputation, 50),
-    karma: num(p.karma, 0),
-    power: num(p.power, 20),
-    wealth: num(p.wealth, 30),
-    health: num(p.health, 100),
-    gold: Math.max(0, num(p.gold, 40)),
+    reputation: clamp(num(p.reputation, 50), 0, 100),
+    karma: clamp(num(p.karma, 0), -100, 100),
+    power: clamp(num(p.power, 20), 0, 100),
+    wealth: clamp(num(p.wealth, 30), 0, 100),
+    health: clamp(num(p.health, 100), 1, 100),
+    gold,
+    goldStats,
     heat: clamp(num(p.heat, 0), 0, 100),
-    relationships:
-      p.relationships && typeof p.relationships === "object"
-        ? (p.relationships as Record<string, number>)
-        : {},
-    inventory:
-      p.inventory && typeof p.inventory === "object"
-        ? (p.inventory as Record<string, number>)
-        : {},
-    record: Array.isArray(p.record) ? (p.record as { day: number; text: string }[]) : [],
-    sentence: Math.max(0, Math.floor(num(p.sentence, 0))),
+    relationships,
+    inventory: cleanCounts(p.inventory),
+    skills: Array.isArray(p.skills)
+      ? [...new Set(p.skills.filter((x): x is string => typeof x === "string" && x.length <= 60))].slice(0, 200)
+      : [],
+    chronicle: Array.isArray(p.chronicle) ? p.chronicle.slice(-300) : [],
+    journal: Array.isArray(p.journal) ? p.journal.slice(-40) : [],
+    news: Array.isArray(p.news) ? p.news.slice(-40) : [],
+    flags: Array.isArray(p.flags)
+      ? [...new Set(p.flags.filter((x): x is string => typeof x === "string"))].slice(-1200)
+      : [],
+    record: Array.isArray(p.record)
+      ? (p.record as { day: number; text: string }[])
+          .filter((r) => r && typeof r === "object" && typeof r.text === "string")
+          .slice(-60)
+      : [],
+    sentence: Math.min(9999, Math.max(0, Math.floor(num(p.sentence, 0)))),
     arrestPending: p.arrestPending === true,
     bail: Math.max(0, Math.floor(num(p.bail, 0))),
     bailDenied: p.bailDenied === true,
@@ -4187,6 +4478,12 @@ const bondKey = (a: number, b: number) => (a < b ? `${a}|${b}` : `${b}|${a}`);
 interface MpPlayerEntry {
   row: typeof schema.mpPlayers.$inferSelect;
   state: MpPlayerState;
+  /** The stored write sequence this entry was loaded at. */
+  baseSeq: number;
+  /** The stored row doesn't read: the seat is quarantined —
+   *  visible as removed, never overwritten, never bricking the
+   *  world for the other Wardens. */
+  quarantined?: boolean;
 }
 
 async function loadMpPlayers(ctx: Ctx, worldId: number): Promise<MpPlayerEntry[]> {
@@ -4196,21 +4493,176 @@ async function loadMpPlayers(ctx: Ctx, worldId: number): Promise<MpPlayerEntry[]
     .from(schema.mpPlayers)
     .where(eq(schema.mpPlayers.worldId, worldId))
     .orderBy(schema.mpPlayers.id);
-  return rows.map((row) => ({ row, state: parsePlayerState(row.state) }));
+  return rows.map((row) => {
+    try {
+      const state = parsePlayerState(row.state);
+      const seq = (state as { _seq?: unknown })._seq;
+      return {
+        row,
+        state,
+        baseSeq: typeof seq === "number" && Number.isFinite(seq) ? Math.floor(seq) : 0,
+      };
+    } catch {
+      console.error("[heal-mp] seat-quarantine");
+      return {
+        row,
+        state: {
+          wardenName: row.name,
+          reputation: 50,
+          karma: 0,
+          power: 20,
+          wealth: 30,
+          health: 100,
+          gold: 0,
+          heat: 0,
+          relationships: {},
+          inventory: {},
+          record: [],
+          sentence: 0,
+          arrestPending: false,
+          decisions: 0,
+          seenChronicle: 0,
+          removed: true,
+        } as MpPlayerState,
+        baseSeq: 0,
+        quarantined: true,
+      };
+    }
+  });
+}
+
+async function assertMpWorldFresh(ctx: Ctx, worldId: number, world: MpWorldState): Promise<void> {
+  const db = ctx.db<typeof schema>();
+  const rows = await db
+    .select()
+    .from(schema.mpWorlds)
+    .where(eq(schema.mpWorlds.id, worldId))
+    .limit(1);
+  const current = rows[0];
+  if (!current) return;
+  try {
+    const stored = JSON.parse(current.state) as { seq?: unknown };
+    const storedSeq =
+      typeof stored.seq === "number" && Number.isFinite(stored.seq)
+        ? Math.floor(stored.seq)
+        : 0;
+    if (storedSeq > (world.seq ?? 0)) {
+      throw new Error("The world moved while you acted — your move wasn't written. Look again and retry.");
+    }
+  } catch (e) {
+    if (e instanceof Error && e.message.startsWith("The world moved")) throw e;
+  }
 }
 
 async function saveMpPlayers(ctx: Ctx, players: MpPlayerEntry[]): Promise<void> {
   const db = ctx.db<typeof schema>();
-  for (const p of players) {
+  const writable = players.filter((p) => !p.quarantined);
+  if (writable.length === 0) return;
+  // One read for every seat: sequence checks, lifetime-coin
+  // reconcile, and changed-row detection all use the stored rows.
+  const currentRows = await db
+    .select()
+    .from(schema.mpPlayers)
+    .where(inArray(schema.mpPlayers.id, writable.map((p) => p.row.id)));
+  const currentById = new Map(currentRows.map((r) => [r.id, r]));
+  for (const p of writable) {
+    const current = currentById.get(p.row.id);
+    if (!current) continue;
+    try {
+      const stored = JSON.parse(current.state) as { _seq?: unknown };
+      const storedSeq =
+        typeof stored._seq === "number" && Number.isFinite(stored._seq)
+          ? Math.floor(stored._seq)
+          : 0;
+      if (storedSeq > p.baseSeq) {
+        throw new Error("The world moved while you acted — your move wasn't written. Look again and retry.");
+      }
+    } catch (e) {
+      if (e instanceof Error && e.message.startsWith("The world moved")) throw e;
+    }
+  }
+  for (const p of writable) {
+    const current = currentById.get(p.row.id);
+    if (!current) continue;
+    // Reconcile lifetime coin against the stored book. Gross flow
+    // (a buy and a sell inside one act) counts both ways; any other
+    // purse movement since the stored state counts net, once.
+    try {
+      const storedState = parsePlayerState(current.state);
+      const base = storedState.goldStats ?? {
+        earned: 0,
+        spent: 0,
+        baseline: storedState.gold,
+      };
+      let earned = base.earned + Math.min(5_000, Math.max(0, Math.floor(p.state.goldStats?.flowEarned ?? 0)));
+      let spent = base.spent + Math.min(5_000, Math.max(0, Math.floor(p.state.goldStats?.flowSpent ?? 0)));
+      const expected = base.baseline + (earned - spent);
+      const uncounted = p.state.gold - expected;
+      if (uncounted > 0) earned += uncounted;
+      if (uncounted < 0) spent += -uncounted;
+      p.state.goldStats = {
+        earned,
+        spent,
+        baseline: p.state.gold - (earned - spent),
+      };
+    } catch {
+      // A stored row that no longer reads is quarantined upstream;
+      // never invent a lifetime book for it here.
+      continue;
+    }
+    const candidate = { ...p.state, _seq: p.baseSeq };
+    let storedCanonical = "";
+    try {
+      storedCanonical = JSON.stringify(parsePlayerState(current.state));
+    } catch {
+      continue;
+    }
+    const name = p.state.wardenName || p.row.name;
+    if (JSON.stringify(candidate) === storedCanonical && current.name === name) {
+      p.state = candidate as MpPlayerState;
+      continue; // unchanged seat: no write, no sequence churn
+    }
+    const nextSeq = p.baseSeq + 1;
+    (p.state as { _seq?: number })._seq = nextSeq;
+    p.baseSeq = nextSeq;
     await db
       .update(schema.mpPlayers)
-      .set({ state: JSON.stringify(p.state), name: p.state.wardenName || p.row.name })
+      .set({ state: JSON.stringify(p.state), name })
       .where(eq(schema.mpPlayers.id, p.row.id));
   }
 }
 
 async function saveMpWorld(ctx: Ctx, worldId: number, world: MpWorldState): Promise<void> {
   const db = ctx.db<typeof schema>();
+  const rows = await db
+    .select()
+    .from(schema.mpWorlds)
+    .where(eq(schema.mpWorlds.id, worldId))
+    .limit(1);
+  const current = rows[0];
+  if (current) {
+    try {
+      const stored = JSON.parse(current.state) as { seq?: unknown };
+      const storedSeq =
+        typeof stored.seq === "number" && Number.isFinite(stored.seq)
+          ? Math.floor(stored.seq)
+          : 0;
+      if (storedSeq > (world.seq ?? 0)) {
+        throw new Error("The world moved while you acted — your move wasn't written. Look again and retry.");
+      }
+      const storedWorld = parseMpWorld(current.state);
+      const before = JSON.stringify({ ...storedWorld, seq: 0 });
+      const after = JSON.stringify({ ...world, seq: 0 });
+      if (before === after) {
+        world.seq = storedSeq;
+        return; // unchanged world: no write, no sequence churn
+      }
+      world.seq = storedSeq + 1;
+    } catch (e) {
+      if (e instanceof Error && e.message.startsWith("The world moved")) throw e;
+      world.seq = (world.seq ?? 0) + 1;
+    }
+  }
   await db
     .update(schema.mpWorlds)
     .set({ state: JSON.stringify(world), updatedAt: new Date() })
@@ -4222,7 +4674,10 @@ async function authMpPlayer(
   worldId: number,
   playerId: number,
   token: string,
-): Promise<{ worldRow: typeof schema.mpWorlds.$inferSelect }> {
+): Promise<{
+  worldRow: typeof schema.mpWorlds.$inferSelect;
+  playerRow: typeof schema.mpPlayers.$inferSelect;
+}> {
   const db = ctx.db<typeof schema>();
   const worlds = await db
     .select()
@@ -4240,7 +4695,47 @@ async function authMpPlayer(
   if (!row || row.worldId !== worldId || row.token !== token) {
     throw new Error("That seat isn't yours — this device doesn't hold its key. Rejoin from the world list on the device that took the seat.");
   }
-  return { worldRow };
+  return { worldRow, playerRow: row };
+}
+
+function mpVersionHash(parts: string[]): string {
+  let h1 = 0x811c9dc5;
+  let h2 = 0x01000193;
+  const text = parts.join("\u0001");
+  for (let i = 0; i < text.length; i++) {
+    const c = text.charCodeAt(i);
+    h1 = Math.imul(h1 ^ c, 0x01000193) >>> 0;
+    h2 = Math.imul(h2 ^ (c + i), 0x85ebca6b) >>> 0;
+  }
+  return `${h1.toString(36)}-${h2.toString(36)}-${text.length}`;
+}
+
+async function mpPayloadVersion(
+  ctx: Ctx,
+  worldRow: typeof schema.mpWorlds.$inferSelect,
+  meId: number,
+): Promise<string> {
+  const db = ctx.db<typeof schema>();
+  const rows = await db
+    .select()
+    .from(schema.mpPlayers)
+    .where(eq(schema.mpPlayers.worldId, worldRow.id))
+    .orderBy(schema.mpPlayers.id);
+  return mpVersionHash([
+    String(worldRow.id),
+    worldRow.code,
+    String(worldRow.closed),
+    String(meId),
+    worldRow.state,
+    ...rows.map((r) =>
+      [
+        r.id,
+        r.name,
+        r.id === meId ? "" : Math.floor(r.lastSeen.getTime() / 60_000),
+        r.state,
+      ].join(":"),
+    ),
+  ]);
 }
 
 async function mpPayload(
@@ -4287,11 +4782,28 @@ async function mpPayload(
     }
     if (touched) worldJson = JSON.stringify(world);
   }
+  const version = mpVersionHash([
+    String(worldRow.id),
+    worldRow.code,
+    String(worldRow.closed),
+    String(meId),
+    worldRow.state,
+    ...players.map((p) =>
+      [
+        p.row.id,
+        p.row.name,
+        p.row.id === meId ? "" : Math.floor(p.row.lastSeen.getTime() / 60_000),
+        p.row.state,
+      ].join(":"),
+    ),
+  ]);
   return {
     worldId: worldRow.id,
     code: worldRow.code,
     closed: worldRow.closed === 1,
     isHost,
+    version,
+    unchanged: false,
     worldJson,
     players: players.map((p) => ({
       id: p.row.id,
@@ -4560,7 +5072,10 @@ function settleMpFrames31(world: MpWorldState, players: MpPlayerEntry[]): void {
         kase.targetName = npcName(id);
       }
       world.frames31.push(kase);
-      world.frames31 = world.frames31.slice(-24);
+      world.frames31 = [
+        ...world.frames31.filter((c) => c.status === "open" || c.status === "convicted"),
+        ...world.frames31.filter((c) => c.status !== "open" && c.status !== "convicted").slice(-8),
+      ];
       chronPush(world, "The Watch", "frame",
         `⚖ A PAGE AGAINST ${kase.targetKind === "warden" ? `WARDEN ${kase.targetName.toUpperCase()}` : kase.targetName.toUpperCase()} — a case is being assembled: ${offense.name.toLowerCase()}, the evidence "uncommonly complete," the bench due at dawn on day ${kase.trialDay}. Cases that arrive complete usually had a carpenter. The framed can challenge it, witness against it, and dig for its seams — the Framing panel holds the tools.`);
     }
