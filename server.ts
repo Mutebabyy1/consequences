@@ -95,7 +95,13 @@ const MIME: Record<string, string> = {
 };
 
 function serveStatic(pathname: string): Response {
-  const rel = normalize(decodeURIComponent(pathname)).replace(/^(\.\.[/\\])+/, "");
+  let decoded: string;
+  try {
+    decoded = decodeURIComponent(pathname);
+  } catch {
+    return new Response("Bad request", { status: 400 });
+  }
+  const rel = normalize(decoded).replace(/^(\.\.[/\\])+/, "");
   const filePath = join(PUBLIC_DIR, rel === "/" || rel === "." ? "index.html" : rel);
   if (existsSync(filePath)) {
     const file = Bun.file(filePath);
@@ -276,7 +282,42 @@ ${stat(played, "Played in the last 24 hours")}
 </html>`;
 }
 
-async function handleStats(req: Request): Promise<Response> {
+// Failed-password rate limit: eight misses per address in ten
+// minutes, then a plain 429. Counts and hints are never revealed,
+// and a correct password clears the address's misses.
+const statsMisses = new Map<string, number[]>();
+function statsClientKey(req: Request, server: { requestIP: (r: Request) => { address: string } | null }): string {
+  const forwarded = req.headers.get("x-forwarded-for")?.split(",")[0]?.trim();
+  return (
+    forwarded ||
+    req.headers.get("x-real-ip") ||
+    req.headers.get("cf-connecting-ip") ||
+    server.requestIP(req)?.address ||
+    "unknown"
+  );
+}
+function statsRateLimited(key: string): boolean {
+  const now = Date.now();
+  const recent = (statsMisses.get(key) ?? []).filter((t) => now - t < 10 * 60_000);
+  statsMisses.set(key, recent);
+  return recent.length >= 8;
+}
+function statsRecordMiss(key: string): void {
+  const now = Date.now();
+  const recent = (statsMisses.get(key) ?? []).filter((t) => now - t < 10 * 60_000);
+  recent.push(now);
+  statsMisses.set(key, recent);
+  if (statsMisses.size > 10_000) {
+    for (const [k, v] of statsMisses) {
+      if (v.every((t) => now - t >= 10 * 60_000)) statsMisses.delete(k);
+    }
+  }
+}
+
+async function handleStats(
+  req: Request,
+  server: { requestIP: (r: Request) => { address: string } | null },
+): Promise<Response> {
   // No password configured on this host: the page does not exist.
   if (!process.env.STATS_PASSWORD) {
     return new Response("Not found", { status: 404 });
@@ -285,6 +326,17 @@ async function handleStats(req: Request): Promise<Response> {
     return statsHtml(STATS_FORM);
   }
   if (req.method !== "POST") return new Response("Not found", { status: 404 });
+  const clientKey = statsClientKey(req, server);
+  if (statsRateLimited(clientKey)) {
+    return new Response("too many attempts", {
+      status: 429,
+      headers: {
+        "content-type": "text/plain; charset=utf-8",
+        "cache-control": "no-store",
+        "retry-after": "600",
+      },
+    });
+  }
   let given = "";
   try {
     const form = await req.formData();
@@ -294,6 +346,7 @@ async function handleStats(req: Request): Promise<Response> {
     given = "";
   }
   if (!statsPasswordOk(given)) {
+    statsRecordMiss(clientKey);
     return new Response("wrong password", {
       status: 401,
       headers: {
@@ -302,15 +355,16 @@ async function handleStats(req: Request): Promise<Response> {
       },
     });
   }
+  statsMisses.delete(clientKey);
   return statsHtml(statsCountsPage());
 }
 
 const server = Bun.serve({
   port: PORT,
   hostname: "0.0.0.0",
-  async fetch(req) {
+  async fetch(req, server) {
     const url = new URL(req.url);
-    if (url.pathname === "/stats") return handleStats(req);
+    if (url.pathname === "/stats") return handleStats(req, server);
     if (url.pathname === "/healthz") return json({ ok: true });
     if (req.method === "POST" && url.pathname.endsWith("/actions")) {
       return handleAction(req);
