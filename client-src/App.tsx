@@ -1,8 +1,9 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { Suspense, lazy, memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useMutation, useQuery } from "@tanstack/react-query";
 import { SafeAreaTopScrim, bytesToBase64 } from "@hatch/space-sdk/client";
 import { api, type ApiResponse } from "./api";
 import { actionFields } from "@hatch/space-sdk/fields" with { type: "macro" };
+import { compactSaveData, healSaveRaw } from "./game/heal";
 import type { Actions } from "../../server/src/actions";
 import {
 BUFFS,
@@ -27,9 +28,14 @@ karmaLabel,
 locationStatuses,
 loyaltyLabel,
 normalizeRun,
+publicName,
 quietRedact,
+reconcileGoldStats,
+recordGoldFlow,
 relationshipLabel,
 reputationLabel,
+STARTING_REGARD,
+STARTING_REGARD_WHY,
 stanceOf,
 type AppliedChange,
 type Choice,
@@ -40,8 +46,6 @@ type Effects,
 type EndingRecord,
 type FactionId,
 type GameState,
-type HallWardenEntry,
-type HellRoadRecord,
 type IronTombstone,
 type NpcId,
 type PlayerDeathRecord,
@@ -68,7 +72,6 @@ NPC_FACTIONS,
 PASTS,
 QUESTS,
 RIVAL,
-WORLD_LORE,
 allyEligibility,
 allyMissionById,
 amplifyEffects,
@@ -111,7 +114,6 @@ type RandomEventChoice,
 type TalkReply,
 } from "./game/systems";
 import heroImg from "./assets/hero.webp";
-import { CreatorMode } from "./creator";
 import {
 CUSTOM_PAST_ECHOES,
 JUDGES,
@@ -277,7 +279,6 @@ processDawn14,
 round14ContextLine,
 } from "./game/round14";
 import { Round14Panels } from "./round14panel";
-import { HelpScreen } from "./help";
 import { processDawn15, round15ContextLine } from "./game/round15";
 import { Round15Panels } from "./round15panel";
 import { processDawn16, round16ContextLine } from "./game/round16";
@@ -327,7 +328,7 @@ FrontDoorStrip,
 StoryReplayPanel,
 WhatsNewPanel,
 } from "./round26";
-import { choiceStakeHints, freeformExamples } from "./game/round26";
+import { choiceStakeHints, freeformExamples, unseenUpdates } from "./game/round26";
 import {
 parseLetterIntent,
 processDawn27,
@@ -438,7 +439,6 @@ saveSettings,
 uiText,
 type GameSettings,
 } from "./settings";
-import { MultiplayerMode } from "./multiplayer";
 import { CustomBuildEditor, buildReady, emptyBuild } from "./buildforge";
 import realmUndertideImg from "./assets/realm-undertide.webp";
 import realmBrightImg from "./assets/realm-bright.webp";
@@ -476,7 +476,7 @@ import districtTempleImg from "./assets/districts/district-temple.webp";
 import districtLedgerImg from "./assets/districts/district-ledger.webp";
 import districtVeilImg from "./assets/districts/district-veil.webp";
 
-/** Painted faces of the twenty-four souls — one consistent harbor style. */
+/** Painted faces of the harbor souls — one consistent harbor style. */
 const PORTRAITS: Partial<Record<NpcId, string>> = {
   mara: portraitMara,
   isolde: portraitIsolde,
@@ -517,6 +517,68 @@ const DISTRICT_IMAGES: Record<string, string> = {
 
 const FIELDS = actionFields<typeof Actions>();
 
+// Heavy side doors load only when opened. The campaign's first paint
+// does not carry Creator, shared worlds, or the full Help text.
+const CreatorMode = lazy(async () => ({
+  default: (await import("./creator")).CreatorMode,
+}));
+const HelpScreen = lazy(async () => ({
+  default: (await import("./help")).HelpScreen,
+}));
+const MultiplayerMode = lazy(async () => ({
+  default: (await import("./multiplayer")).MultiplayerMode,
+}));
+
+function ModeLoading({ label }: { label: string }) {
+  return (
+    <div className="mx-auto w-full max-w-2xl px-4 pt-10 pb-16" role="status">
+      <p className="font-display text-sm font-bold tracking-widest uppercase">{label}</p>
+      <p className="mt-2 text-sm text-[var(--dim)]">Opening the door…</p>
+    </div>
+  );
+}
+
+/** The rotating examples live in this small component, so their
+ *  seven-second tick re-renders one textarea — never the whole game. */
+function FreeformTextarea({
+  id,
+  run,
+  value,
+  onChange,
+}: {
+  id: string;
+  run: GameState | null;
+  value: string;
+  onChange: (value: string) => void;
+}) {
+  const [exampleIdx, setExampleIdx] = useState(0);
+  const examples = useMemo(
+    () => (run ? freeformExamples(run) : []),
+    [run],
+  );
+  useEffect(() => {
+    const t = setInterval(() => {
+      if (document.visibilityState === "visible")
+        setExampleIdx((i) => i + 1);
+    }, 7000);
+    return () => clearInterval(t);
+  }, []);
+  return (
+    <textarea
+      id={id}
+      {...FIELDS.resolveFreeform.playerAction}
+      value={value}
+      onChange={(e) => onChange(e.target.value)}
+      rows={4}
+      placeholder={
+        examples[exampleIdx % Math.max(1, examples.length)] ??
+        "I tell Sella, in front of everyone, that…"
+      }
+      className="mt-3 w-full rounded-lg border border-[var(--border)] bg-[var(--bg)] px-3 py-2 text-[16px] leading-relaxed"
+    />
+  );
+}
+
 const CHAPTER_IMAGES: Record<number, string> = {
   1: chapter1Img,
   2: chapter2Img,
@@ -553,148 +615,26 @@ function bodyText(scene: Scene, state: GameState): string[] {
   return typeof scene.body === "function" ? scene.body(state) : scene.body;
 }
 
-function parseSave(raw: string | null): SaveData {
-  const empty: SaveData = {
-    run: null,
-    endingsFound: [],
-    playerDeaths: [],
-    endingRecords: [],
-    runsCompleted: 0,
-    secretFound: false,
-    feats: [],
-    claimedFeats: [],
-    honorTitles: [],
-    lorePages: [],
-    cosmetics: [],
-    ironTombstones: [],
-    hellRoads: {},
-    legacySeed: null,
-  };
-  if (!raw) return empty;
-  try {
-    const parsed = JSON.parse(raw) as SaveData;
-    if (parsed && typeof parsed === "object") {
-      return {
-        run: parsed.run ? normalizeRun(parsed.run) : null,
-        endingsFound: Array.isArray(parsed.endingsFound)
-          ? parsed.endingsFound.filter((e) =>
-              REGULAR_ENDINGS.some((r) => r.id === e),
-            )
-          : [],
-        playerDeaths: Array.isArray(parsed.playerDeaths)
-          ? parsed.playerDeaths.filter(
-              (d): d is PlayerDeathRecord =>
-                !!d && typeof d === "object" && typeof d.name === "string",
-            )
-          : [],
-        endingRecords: Array.isArray(parsed.endingRecords)
-          ? parsed.endingRecords.filter(
-              (r): r is EndingRecord =>
-                !!r &&
-                typeof r === "object" &&
-                typeof r.id === "string" &&
-                // A record for the hidden ending is kept only when the
-                // ledger's secretFound says it was truly earned —
-                // otherwise it is stripped, leaving no trace.
-                (REGULAR_ENDINGS.some((e) => e.id === r.id) ||
-                  (r.id === SECRET_ENDING.id && parsed.secretFound === true)),
-            )
-          : [],
-        runsCompleted:
-          typeof parsed.runsCompleted === "number" ? parsed.runsCompleted : 0,
-        secretFound: parsed.secretFound === true,
-        feats: Array.isArray(parsed.feats)
-          ? parsed.feats.filter(
-              (f) =>
-                typeof f === "string" &&
-                achievementById(f) !== undefined &&
-                // The crossing's honor is kept only when the ledger's
-                // secretFound says it was truly earned — otherwise it
-                // is stripped, leaving no trace, like its ending.
-                (f !== SECRET_ACHIEVEMENT.id || parsed.secretFound === true),
-            )
-          : [],
-        claimedFeats: Array.isArray(parsed.claimedFeats)
-          ? parsed.claimedFeats.filter(
-              (f) => typeof f === "string" && achievementById(f) !== undefined,
-            )
-          : [],
-        honorTitles: Array.isArray(parsed.honorTitles)
-          ? parsed.honorTitles.filter(
-              (t) => typeof t === "string" && titleById(t) !== undefined,
-            )
-          : [],
-        lorePages: Array.isArray(parsed.lorePages)
-          ? parsed.lorePages.filter(
-              (p) => typeof p === "string" && loreById(p) !== undefined,
-            )
-          : [],
-        cosmetics: Array.isArray(parsed.cosmetics)
-          ? parsed.cosmetics.filter(
-              (c) => typeof c === "string" && cosmeticById(c) !== undefined,
-            )
-          : [],
-        // The last opening this ledger dealt — kept across reloads so
-        // the next new game never repeats it back-to-back.
-        lastOpeningId:
-          typeof parsed.lastOpeningId === "string" &&
-          OPENINGS.some((o) => o.id === parsed.lastOpeningId)
-            ? parsed.lastOpeningId
-            : undefined,
-        // Round thirty-two: the Iron graves of this ledger — kept
-        // across every write, so a dead Iron Warden stays dead.
-        ironTombstones: Array.isArray(parsed.ironTombstones)
-          ? parsed.ironTombstones
-              .filter(
-                (t): t is IronTombstone =>
-                  !!t && typeof t === "object" && typeof t.key === "string" && typeof t.name === "string",
-              )
-              .slice(-24)
-          : [],
-        // Round thirty-three: the Undertide roads and the Legacy
-        // seed ride the same parse — a dead Warden's stages and a
-        // finished Warden's echo survive reloads and save codes.
-        hellRoads:
-          parsed.hellRoads && typeof parsed.hellRoads === "object"
-            ? Object.fromEntries(
-                Object.entries(parsed.hellRoads as Record<string, unknown>)
-                  .filter(
-                    (entry): entry is [string, HellRoadRecord] =>
-                      !!entry[1] &&
-                      typeof entry[1] === "object" &&
-                      typeof (entry[1] as HellRoadRecord).name === "string",
-                  )
-                  .slice(-24),
-              )
-            : {},
-        legacySeed:
-          parsed.legacySeed && typeof parsed.legacySeed === "object" && typeof parsed.legacySeed.name === "string"
-            ? {
-                name: parsed.legacySeed.name.slice(0, 40),
-                classId: typeof parsed.legacySeed.classId === "string" ? parsed.legacySeed.classId : null,
-                epithet: typeof parsed.legacySeed.epithet === "string" ? parsed.legacySeed.epithet.slice(0, 80) : "",
-                heirloomId: typeof parsed.legacySeed.heirloomId === "string" ? parsed.legacySeed.heirloomId : "",
-                karma: typeof parsed.legacySeed.karma === "number" ? parsed.legacySeed.karma : 0,
-                reputation: typeof parsed.legacySeed.reputation === "number" ? parsed.legacySeed.reputation : 0,
-                generation: typeof parsed.legacySeed.generation === "number" ? parsed.legacySeed.generation : 1,
-              }
-            : null,
-        // The Hall of Wardens: finished Wardens, remembered in-world
-        // by every later run on this device.
-        hallOfWardens: Array.isArray(parsed.hallOfWardens)
-          ? parsed.hallOfWardens
-              .filter(
-                (h): h is HallWardenEntry =>
-                  !!h && typeof h === "object" && typeof h.name === "string" && typeof h.line === "string",
-              )
-              .slice(-24)
-          : [],
-      };
-    }
-  } catch {
-    /* corrupted save falls through to a fresh one */
+function parseSave(raw: string | null, slot?: number): SaveData {
+  const healed = healSaveRaw(raw);
+  if (healed.codes.length > 0) {
+    console.error(`[heal] ${healed.codes.join(",")}`);
   }
-  return empty;
+  if (!healed.quarantined) return healed.data;
+  // The stored record doesn't read. It is quarantined on this
+  // device and never overwritten by the empty shape; the device
+  // backup, if it reads, stands in its place.
+  if (slot !== undefined && raw) {
+    try {
+      localStorage.setItem(`vesskar_quarantine_${slot}_${Date.now()}`, raw);
+      const backup = localStorage.getItem(`vesskar_backup_${slot}`);
+      if (backup) {
+        const fromBackup = healSaveRaw(backup);
+        if (!fromBackup.quarantined) return fromBackup.data;
+      }
+    } catch { /* storage unavailable — the empty ledger stands */ }
+  }
+  return healed.data;
 }
 
 /** Achievements a run has earned, merged into a ledger's kept list. */
@@ -775,7 +715,7 @@ function Meter({
   );
 }
 
-function StatBlock({ state }: { state: GameState }) {
+const StatBlock = memo(function StatBlock({ state }: { state: GameState }) {
   return (
     <div>
       <div className="grid grid-cols-2 gap-x-4 gap-y-3 sm:grid-cols-4">
@@ -971,9 +911,9 @@ function StatBlock({ state }: { state: GameState }) {
       )}
     </div>
   );
-}
+});
 
-function CastPanel({
+const CastPanel = memo(function CastPanel({
   state,
   onToggleAlly,
   onRetaliate,
@@ -987,7 +927,19 @@ function CastPanel({
 }) {
   const [openStory, setOpenStory] = useState<string | null>(null);
   const [castQuery, setCastQuery] = useState("");
+  const [castShown, setCastShown] = useState(12);
   const busy = new Set(state.allyMissions.map((m) => m.npcId));
+  const filteredCast = useMemo(() => {
+    const q = castQuery.trim().toLowerCase();
+    return CAST.filter(
+      (npc) =>
+        (npc.id !== "cassian" || cassianDiscovered(state)) &&
+        (q === "" ||
+          `${npc.name} ${npc.role} ${npc.personality} ${npc.blurb}`
+            .toLowerCase()
+            .includes(q)),
+    );
+  }, [castQuery, state]);
   return (
     <div>
       <label className="sr-only" htmlFor="cast-search">
@@ -997,19 +949,12 @@ function CastPanel({
         id="cast-search"
         type="search"
         value={castQuery}
-        onChange={(e) => setCastQuery(e.target.value)}
+        onChange={(e) => { setCastQuery(e.target.value); setCastShown(12); }}
         placeholder="Search the cast — name, role, story…"
         className="mb-3 w-full rounded-lg border border-[var(--border)] bg-[var(--bg)] px-3 py-2 text-[15px]"
       />
     <ul className="space-y-4">
-      {CAST.filter(
-        (npc) =>
-          (npc.id !== "cassian" || cassianDiscovered(state)) &&
-          (castQuery.trim() === "" ||
-            `${npc.name} ${npc.role} ${npc.personality} ${npc.blurb}`
-              .toLowerCase()
-              .includes(castQuery.trim().toLowerCase())),
-      ).map((npc) => {
+      {filteredCast.slice(0, castShown).map((npc) => {
         const v = state.relationships[npc.id] ?? 0;
         const isAlly = state.allies.includes(npc.id);
         const isDead = state.dead.includes(npc.id);
@@ -1023,6 +968,8 @@ function CastPanel({
           <li key={npc.id} className={`flex gap-3 ${isDead ? "opacity-75" : ""}`}>
             {PORTRAITS[npc.id] ? (
               <img
+                loading="lazy"
+                decoding="async"
                 src={PORTRAITS[npc.id]}
                 alt={`Painted portrait of ${npc.name}`}
                 className={`h-10 w-10 shrink-0 rounded-full object-cover ${isDead ? "grayscale" : ""}`}
@@ -1067,6 +1014,11 @@ function CastPanel({
                 </p>
               ) : (
                 <>
+                  {v === STARTING_REGARD[npc.id] && STARTING_REGARD_WHY[npc.id] && (
+                    <p className="mt-0.5 text-xs leading-relaxed text-[var(--dim)] italic">
+                      {STARTING_REGARD_WHY[npc.id]}
+                    </p>
+                  )}
                   <Meter
                     value={v}
                     min={-100}
@@ -1232,9 +1184,18 @@ function CastPanel({
         );
       })}
     </ul>
+      {filteredCast.length > castShown && (
+        <button
+          type="button"
+          onClick={() => setCastShown((n) => n + 12)}
+          className="font-display mt-3 min-h-10 rounded-lg border border-[var(--border)] px-4 py-2 text-[11px] font-semibold tracking-widest uppercase"
+        >
+          Show more souls
+        </button>
+      )}
     </div>
   );
-}
+});
 
 function CityPanel({ state }: { state: GameState }) {
   const locations = locationStatuses(state);
@@ -2003,6 +1964,7 @@ function BusinessPanel({
               {CAST.filter(
                 (c) =>
                   !state.dead.includes(c.id) &&
+                  (c.id !== "cassian" || cassianDiscovered(state)) &&
                   (state.relationships[c.id] ?? 0) >= 20 &&
                   !state.businesses.some((x) => x.staff.includes(c.id)),
               ).map((c) => (
@@ -2597,7 +2559,7 @@ function Round8Panels({
               >
                 <option value="whoever">Whoever kills me</option>
                 {livingCast.map((c) => (
-                  <option key={c.id} value={c.id}>If {c.name} kills me</option>
+                  <option key={c.id} value={c.id}>If {publicName(state, c.id)} kills me</option>
                 ))}
               </select>
             </div>
@@ -2629,7 +2591,7 @@ function Round8Panels({
             >
               <option value="">Name a mark…</option>
               {livingCast.map((c) => (
-                <option key={c.id} value={c.id}>{c.name} — {hitPrice(state, c.id)} gold</option>
+                <option key={c.id} value={c.id}>{publicName(state, c.id)} — {hitPrice(state, c.id)} gold</option>
               ))}
             </select>
             <button
@@ -2645,7 +2607,7 @@ function Round8Panels({
             <ul className="mt-2 space-y-1">
               {state.hits.filter((h) => h.by === "warden").map((h) => (
                 <li key={h.id} className="text-[13px] leading-relaxed text-[var(--dim)]">
-                  Outstanding: a contract on {CAST.find((c) => c.id === h.target)?.name ?? h.target}, placed day {h.placedDay} for {h.price} gold. The dark is working on it.
+                  Outstanding: a contract on {publicName(state, h.target)}, placed day {h.placedDay} for {h.price} gold. The dark is working on it.
                 </li>
               ))}
             </ul>
@@ -2957,6 +2919,8 @@ function PeoplePanel({
             <li key={npc.id} className="flex gap-3">
               {portrait ? (
                 <img
+                  loading="lazy"
+                  decoding="async"
                   src={portrait}
                   alt={`Painted portrait of ${npc.name}`}
                   className="h-14 w-14 shrink-0 rounded-lg object-cover"
@@ -3584,63 +3548,77 @@ function tickDecision(state: GameState): GameState {
   // the road being named, rivals moving on the chair, grudges
   // collecting themselves, a quiet man's strings — and, when the
   // record demands it, a knife in the dark.
-  {
+  try {
     const d7 = processDawn7(s);
     s = d7.state;
     changes.push(...d7.notes);
+  } catch {
+    console.error("[heal-dawn] processDawn7");
   }
   // Round eight settles at dawn: the living world — aging and
   // sickness, feelings drifting, the bank, the Crier, schemes and
   // contracts, straying hearts, found kin, and the shadow's slow
   // assembly.
-  {
+  try {
     const d8 = processDawn8(s);
     s = d8.state;
     changes.push(...d8.notes);
+  } catch {
+    console.error("[heal-dawn] processDawn8");
   }
   // Round twelve settles last of all: the wide harbor — wards and
   // raids, the community's verdict, grudges and their arrangements,
   // hired knives and their reports, witnesses, sharks, hunters,
   // letters, dreams, the world's own weather, and life's own rare
   // sudden hand — has the final word of the night.
-  {
+  try {
     const d12 = processDawn12(s);
     s = d12.state;
     changes.push(...d12.notes);
+  } catch {
+    console.error("[heal-dawn] processDawn12");
   }
   // Round thirteen: the children of the slain — their roads drift
   // with the killer's conduct, the chair's household grows, and a
   // cruel parent's child may open the inside door.
-  {
+  try {
     const d13 = processDawn13(s);
     s = d13.state;
     changes.push(...d13.notes);
+  } catch {
+    console.error("[heal-dawn] processDawn13");
   }
   // Round fourteen settles last: free will on children (late broods
   // surfacing, lines ending and written down), insurance premiums
   // and the sly partner's arithmetic, NPC schemes under the same
   // law, the Watch's salary and its covers, loot taken and waiting,
   // and the campaign director's chapter bookkeeping.
-  {
+  try {
     const d14 = processDawn14(s, Math.random, sceneById(s.sceneId)?.chapter ?? 1);
     s = d14.state;
     changes.push(...d14.notes);
+  } catch {
+    console.error("[heal-dawn] processDawn14");
   }
   // Round fifteen settles the everyday: hunger and hygiene, sleep
   // and seasons, small illnesses, rent, petty crime aimed at the
   // Warden, schooldays, rituals, and mood's slow weather.
-  {
+  try {
     const d15 = processDawn15(s);
     s = d15.state;
     changes.push(...d15.notes);
+  } catch {
+    console.error("[heal-dawn] processDawn15");
   }
   // Round sixteen settles the villain book's weather: his planted
   // leads surface, and a growing case teaches the chair to hire
   // guard — costlier routes, never closed ones.
-  {
+  try {
     const d16 = processDawn16(s);
     s = d16.state;
     changes.push(...d16.notes);
+  } catch {
+    console.error("[heal-dawn] processDawn16");
   }
   // Round seventeen settles the keystone last: the claims ledger
   // audits itself against the facts, the poster is reprinted, the
@@ -3648,10 +3626,12 @@ function tickDecision(state: GameState): GameState {
   // the ladders climb one rung, and the quiet man — if he is
   // still weather — spends what he was told and, when his law
   // allows it, kills in his own clean handwriting.
-  {
+  try {
     const d17 = processDawn17(s);
     s = d17.state;
     changes.push(...d17.notes);
+  } catch {
+    console.error("[heal-dawn] processDawn17");
   }
   // Round eighteen settles the reckoning after the keystone: the
   // machinery drifts the government's two karmas, governments fall
@@ -3659,20 +3639,24 @@ function tickDecision(state: GameState): GameState {
   // the reign, the harbor's own book is kept on its people, and —
   // once the investigation has earned the name — the known man
   // works his way back in the open.
-  {
+  try {
     const d18 = processDawn18(s);
     s = d18.state;
     changes.push(...d18.notes);
+  } catch {
+    console.error("[heal-dawn] processDawn18");
   }
   // Round twenty settles last: the press works its dawn pass
   // (bylines, developing stories, corrections, letters, the
   // classifieds), the harbor learns the quiet truth by inches —
   // and is played anyway, knowing or not — and in free roam the
   // aftermath reshapes the world around the fate the Warden chose.
-  {
+  try {
     const d20 = processDawn20(s);
     s = d20.state;
     changes.push(...d20.notes);
+  } catch {
+    console.error("[heal-dawn] processDawn20");
   }
   // Round twenty-seven settles last of all: the people, in person —
   // ambitions drifting and concluding on their own, arcs resolving
@@ -3680,57 +3664,67 @@ function tickDecision(state: GameState): GameState {
   // answered in the writers' own voices, leveraged secrets leaking,
   // Bell Day dawning and being remembered, and an apprentice's
   // errands, neglect, and one small mercy coming home.
-  {
+  try {
     const d27 = processDawn27(s);
     s = d27.state;
     changes.push(...d27.notes);
+  } catch {
+    console.error("[heal-dawn] processDawn27");
   }
   // Round twenty-nine settles last of all: the book pays or keeps
   // in the open, percentages grow a tad on level-ups with the math
   // printed, markers sour toward the sharks, the marriage alliance
   // lands, tenants pay and feud, fevers and crises breathe, favors
   // repay themselves, and the harbor writes its interludes.
-  {
+  try {
     const d29 = processDawn29(s);
     s = d29.state;
     changes.push(...d29.notes);
+  } catch {
+    console.error("[heal-dawn] processDawn29");
   }
   // Round thirty closes the dawn: rest pays its small wage, the
   // wanted book breathes (districts, posters, sanctuary, hunters,
   // a frame's seams), the Cells' missed meals collect, and the
   // relationship book takes its snapshots.
-  {
+  try {
     const d30 = processDawn30(s, Math.random);
     s = d30.state;
     changes.push(...d30.notes);
+  } catch {
+    console.error("[heal-dawn] processDawn30");
   }
   // Round thirty-one settles after the measure: the framing book —
   // trials of the framed, investigations closing at their printed
   // pace, the framed digging, planted sentences served out, and
   // the harbor planting frames of its own, on the Warden and on
   // each other, by the same rules the Warden plants by.
-  {
+  try {
     const d31 = processDawn31(s, Math.random);
     s = d31.state;
     changes.push(...d31.notes);
+  } catch {
+    console.error("[heal-dawn] processDawn31");
   }
   // Round thirty-two settles with the dawn: the larder's freshness,
   // the starving body's arithmetic, the food businesses' tables,
   // and the companion's hunger, loyalty, and roads out.
-  {
+  try {
     const d32 = processDawn32(s, Math.random);
     s = d32.state;
     changes.push(...d32.notes);
+  } catch {
+    console.error("[heal-dawn] processDawn32");
   }
   // Round thirty-three wakes last: the tide turns, the boards
   // refresh, the calendar speaks, the inbox fills, the mill turns,
   // and the dead — occasionally — come back.
-  s = processDawn33(s, Math.random);
+  try { s = processDawn33(s, Math.random); } catch { console.error("[heal-dawn] processDawn33"); }
   // Round thirty-four settles after even that: the afterlife book
   // sorts the fresh dead (an angel may refuse one first), the
   // Undertide's prisoners climb or suffer, the returned act on
   // their hauntings, and the Bright Shore sometimes leans down.
-  s = processDawn34(s, Math.random);
+  try { s = processDawn34(s, Math.random); } catch { console.error("[heal-dawn] processDawn34"); }
   if (changes.length > 0) {
     s = { ...s, notices: [...changes, ...s.notices].slice(0, 5) };
   }
@@ -3813,29 +3807,31 @@ function xpToast(
  *  the toasts name what the numbers mean. */
 function consequenceToasts(
   changes: AppliedChange[],
+  reason?: string,
 ): { text: string; tone: "good" | "bad" | "dim" }[] {
+  const because = reason ? ` — because ${reason}` : "";
   const out: { text: string; tone: "good" | "bad" | "dim" }[] = [];
   for (const c of changes) {
     if (c.label.startsWith("†")) {
-      out.push({ text: `${c.label}. The harbor will remember.`, tone: "bad" });
+      out.push({ text: `${c.label}. The harbor will remember${because}.`, tone: "bad" });
     } else if (c.label.includes("— loyalty")) {
       const name = c.label.split(" — ")[0]!;
       if (c.delta <= -8) {
         out.push({
-          text: `⚠ ${name}'s loyalty is cracking. Win them back — or count what it costs when they go.`,
+          text: `⚠ ${name}'s loyalty is cracking${because}. Win them back — or count what it costs when they go.`,
           tone: "bad",
         });
       } else if (c.delta >= 8) {
-        out.push({ text: `${name}'s loyalty deepens.`, tone: "good" });
+        out.push({ text: `${name}'s loyalty deepens${because}.`, tone: "good" });
       }
     } else if (c.label.startsWith("Injured:")) {
-      out.push({ text: `${c.label} — that will linger until treated or rested out.`, tone: "bad" });
+      out.push({ text: `${c.label}${because} — that will linger until treated or rested out.`, tone: "bad" });
     } else if (
       Math.abs(c.delta) >= 10 &&
       CAST.some((n) => n.name.split(" ")[0] === c.label)
     ) {
       out.push({
-        text: `${c.label} will remember this.`,
+        text: `${c.label} will remember this${because}.`,
         tone: c.delta > 0 ? "good" : "bad",
       });
     }
@@ -3905,9 +3901,11 @@ function LawPanel({ record }: { record: RecordEntry[] }) {
 function SettingsPanel({
   settings,
   setSettings,
+  view = "display",
 }: {
   settings: GameSettings;
   setSettings: (fn: (s: GameSettings) => GameSettings) => void;
+  view?: "display" | "gameplay" | "confirm" | "mutes";
 }) {
   const toggle = (
     key:
@@ -3939,6 +3937,7 @@ function SettingsPanel({
   );
   return (
     <div className="mt-4 space-y-4">
+      {view === "display" && (
       <section className="rounded-xl border border-[var(--border)] bg-[var(--surface)] p-4">
         <h2 className="font-display text-xs font-semibold tracking-widest uppercase">
           Display & reading
@@ -4014,6 +4013,8 @@ function SettingsPanel({
           </div>
         </div>
       </section>
+      )}
+      {view === "gameplay" && (
       <section className="rounded-xl border border-[var(--border)] bg-[var(--surface)] p-4">
         <h2 className="font-display text-xs font-semibold tracking-widest uppercase">
           Gameplay
@@ -4114,6 +4115,8 @@ function SettingsPanel({
           </div>
         </div>
       </section>
+      )}
+      {view === "confirm" && (
       <section className="rounded-xl border border-[var(--border)] bg-[var(--surface)] p-4">
         <h2 className="font-display text-xs font-semibold tracking-widest uppercase">
           Confirmations
@@ -4123,6 +4126,7 @@ function SettingsPanel({
           {toggle("holdConfirm", "Hold to confirm", "On top of asking twice, the Restart button must be pressed and held for a full second before it can be confirmed. For pockets, buses, and tired thumbs.")}
         </ul>
       </section>
+      )}
     </div>
   );
 }
@@ -4181,7 +4185,7 @@ export function PanelResultOverlay({
         <button
           type="button"
           onClick={onClose}
-          className="font-display mt-4 min-h-11 w-full rounded-lg bg-[var(--accent)] px-4 py-2.5 text-xs font-bold tracking-widest text-[#101216] uppercase"
+          className="font-display mt-4 min-h-11 w-full rounded-lg bg-[var(--accent)] px-4 py-2.5 text-xs font-bold tracking-widest text-[var(--on-accent)] uppercase"
         >
           Got it
         </button>
@@ -4338,24 +4342,38 @@ export function App() {
   // treatment — its own sub-shelf bar, one labeled section shown at
   // a time, so no tab is one long scroll. The Codex and Honors
   // screens carry the same pattern (codexSub / honorsFilter).
-  const [wardenSub, setWardenSub] = useState<"home" | "rest" | "skills" | "law">("home");
-  const [citySub, setCitySub] = useState<"quests" | "boards" | "venues" | "places" | "danger">("quests");
+  const [wardenSub, setWardenSub] = useState<"home" | "hearth" | "rest" | "skills" | "law">("home");
+  const [citySub, setCitySub] = useState<"quests" | "boards" | "venues" | "places" | "districts" | "danger">("quests");
   const [coinSub, setCoinSub] = useState<"market" | "cargo" | "eel" | "craft">("market");
-  const [peopleSub, setPeopleSub] = useState<"person" | "arcs" | "crew" | "family" | "afterlife">("person");
+  const [peopleSub, setPeopleSub] = useState<"person" | "arcs" | "letters" | "crew" | "family" | "afterlife">("person");
   const [systemsSub, setSystemsSub] = useState<"bank" | "undertakings" | "care" | "dark" | "life" | "campaign" | "wide">("bank");
-  const [recordsSub, setRecordsSub] = useState<"reference" | "money" | "cast" | "story">("reference");
+  const [recordsSub, setRecordsSub] = useState<"reference" | "money" | "cast" | "story" | "feedback">("reference");
   const [codexSub, setCodexSub] = useState<"guide" | "story" | "people" | "dead" | "lore">("guide");
-  const [honorsFilter, setHonorsFilter] = useState<string>("all");
+  // Version 38: honors open on the first category, never the whole
+  // wall; "all" stays an explicit choice.
+  const [honorsFilter, setHonorsFilter] = useState<string>("The Campaign");
+  const [honorsShown, setHonorsShown] = useState(15);
+  const [codexShown, setCodexShown] = useState(15);
+  // Version 38 view-switching: title doors, setup steps, the class
+  // picker, settings views, news views, campaign/wide sub-views.
+  const [titleView, setTitleView] = useState<"play" | "learn" | "together" | "news" | "settings">("play");
+  const [whatsNewTick, setWhatsNewTick] = useState(0);
+  const [setupStep, setSetupStep] = useState<"name" | "past" | "terms" | "opening">("name");
+  const [setupPastQuery, setSetupPastQuery] = useState("");
+  const [setupPastShown, setSetupPastShown] = useState(4);
+  const [classPick, setClassPick] = useState<string>("");
+  const [classSkillsOpen, setClassSkillsOpen] = useState(false);
+  const [settingsView, setSettingsView] = useState<"display" | "gameplay" | "confirm" | "mutes">("display");
+  const [muteQuery, setMuteQuery] = useState("");
+  const [newsSub, setNewsSub] = useState<"now" | "press" | "rumors">("now");
+  const [campaignSub, setCampaignSub] = useState<"chair" | "quiet" | "gov" | "watch" | "after">("chair");
+  const [wideSub, setWideSub] = useState<"informants" | "mentor" | "ferry" | "faces" | "undertide" | "storybook">("informants");
+  const [deathText, setDeathText] = useState("");
+  const [tutorialStep, setTutorialStep] = useState(0);
   const [freeText, setFreeText] = useState("");
   const [freeError, setFreeError] = useState<string | null>(null);
-  // Round twenty-six: the type-anything box teaches by example —
-  // its placeholder rotates through moves drawn from where this
-  // Warden actually stands (district, heat, family, crew).
-  const [freeExampleIdx, setFreeExampleIdx] = useState(0);
-  useEffect(() => {
-    const t = setInterval(() => setFreeExampleIdx((i) => i + 1), 7000);
-    return () => clearInterval(t);
-  }, []);
+  // The type-anything placeholder rotates inside FreeformTextarea,
+  // scoped to that component alone.
   const [saveError, setSaveError] = useState<string | null>(null);
   const [confirmRestart, setConfirmRestart] = useState(false);
   // The court's last word, shown on the trial / Salt Cells screens.
@@ -4372,7 +4390,7 @@ export function App() {
   const [saveNote, setSaveNote] = useState<string | null>(null);
   const [questSearch, setQuestSearch] = useState("");
   const [invSearch, setInvSearch] = useState("");
-  const latestSaveRef = useRef<{ slot: number; data: SaveData } | null>(null);
+  const latestSaveRef = useRef<{ slot: number; data: SaveData; serialized: string } | null>(null);
   const outcomeRestoredRef = useRef<string>("");
   // Round twenty-eight: one resolution per decision point. A story
   // choice, an event choice, or a typed act is resolved from a state
@@ -4383,6 +4401,22 @@ export function App() {
   // real resolution advances the decision count, so the next
   // legitimate act always carries a fresh key.
   const resolutionLockRef = useRef<string>("");
+  const saveSeqRef = useRef<Record<number, number>>({});
+  const saveInFlightRef = useRef(false);
+  const pendingSaveRef = useRef<Record<number, string>>({});
+  const saveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const lastTapRef = useRef<{ key: string; state: GameState; at: number } | null>(null);
+  /** One physical tap, one deed: a double-dispatched click carries
+   *  the same pre-tap state object, while the next legitimate tap
+   *  carries the new state the first tap produced. */
+  const claimTap = (key: string, state: GameState): boolean => {
+    const now = Date.now();
+    const last = lastTapRef.current;
+    if (last && last.key === key && last.state === state && now - last.at < 500)
+      return false;
+    lastTapRef.current = { key, state, at: now };
+    return true;
+  };
   const claimResolution = (slot: number, s: GameState): boolean => {
     const key = `${slot}:${s.sceneId}:${s.decisions}`;
     if (resolutionLockRef.current === key) return false;
@@ -4398,14 +4432,15 @@ export function App() {
     const flush = () => {
       const ref = latestSaveRef.current;
       if (!ref) return;
+      if (saveTimerRef.current) {
+        clearTimeout(saveTimerRef.current);
+        saveTimerRef.current = null;
+      }
       void api
-        .saveGame({ slot: ref.slot, data: JSON.stringify(ref.data) })
+        .saveGame({ slot: ref.slot, data: ref.serialized })
         .catch(() => undefined);
       try {
-        localStorage.setItem(
-          `vesskar_backup_${ref.slot}`,
-          JSON.stringify(ref.data),
-        );
+        localStorage.setItem(`vesskar_backup_${ref.slot}`, ref.serialized);
         localStorage.setItem("vesskar_last_seen", String(Date.now()));
       } catch { /* the server write above is the real one */ }
     };
@@ -4425,13 +4460,27 @@ export function App() {
     if (slot1Query.data && slot3Query.data && slot4Query.data && !loadedRef.current) {
       loadedRef.current = true;
       const loaded: Record<number, SaveData> = {
-        1: parseSave(slot1Query.data.data),
-        3: parseSave(slot3Query.data.data),
-        4: parseSave(slot4Query.data.data),
+        1: parseSave(slot1Query.data.data, 1),
+        3: parseSave(slot3Query.data.data, 3),
+        4: parseSave(slot4Query.data.data, 4),
       };
+      for (const n of CAMPAIGN_SLOTS) {
+        saveSeqRef.current[n] = loaded[n]?.seq ?? 0;
+      }
       setSlots(loaded);
       const firstRun = CAMPAIGN_SLOTS.find((n) => loaded[n]?.run);
       if (firstRun) setActiveSlot(firstRun);
+      // A fallen Warden mid-Undertide survives the reload: the
+      // death screen and the climb are restored exactly.
+      const fallenSlot = CAMPAIGN_SLOTS.find(
+        (n) => !loaded[n]?.run && loaded[n]?.fallenRun,
+      );
+      if (!firstRun && fallenSlot) {
+        setActiveSlot(fallenSlot);
+        setHellFallen(loaded[fallenSlot]?.fallenRun ?? null);
+        setEndingId("permadeath");
+        setScreen("death");
+      }
     }
   }, [slot1Query.data, slot3Query.data, slot4Query.data]);
 
@@ -4524,14 +4573,42 @@ export function App() {
     });
   };
 
-  const saveMutation = useMutation({
-    mutationFn: async (args: { slot: number; data: SaveData }) =>
-      await api.saveGame({ slot: args.slot, data: JSON.stringify(args.data) }),
-    onError: (e) =>
-      setSaveError(
-        e instanceof Error ? e.message : "Saving failed — your run is kept on this screen.",
-      ),
-  });
+  // Saves are serialized and coalesced: rapid taps collapse to the
+  // newest state per ledger inside a short window, one write rides
+  // at a time, and an older write can never land after a newer one
+  // (the server also refuses a stale sequence outright). The local
+  // state and device backup update immediately on every persist;
+  // leaving/hiding flushes the newest serialized save at once.
+  const drainSaves = () => {
+    if (saveInFlightRef.current) return;
+    const entry = Object.entries(pendingSaveRef.current)[0];
+    if (!entry) return;
+    const slot = Number(entry[0]);
+    const serialized = entry[1];
+    delete pendingSaveRef.current[slot];
+    saveInFlightRef.current = true;
+    api
+      .saveGame({ slot, data: serialized })
+      .then(() => setSaveError(null))
+      .catch((e: unknown) =>
+        setSaveError(
+          e instanceof Error ? e.message : "Saving failed — your run is kept on this screen.",
+        ),
+      )
+      .finally(() => {
+        saveInFlightRef.current = false;
+        drainSaves();
+      });
+  };
+  const sendSave = (slot: number, serialized: string) => {
+    pendingSaveRef.current[slot] = serialized;
+    if (saveInFlightRef.current) return;
+    if (saveTimerRef.current) clearTimeout(saveTimerRef.current);
+    saveTimerRef.current = setTimeout(() => {
+      saveTimerRef.current = null;
+      drainSaves();
+    }, 150);
+  };
 
   const save: SaveData | null = slots
     ? (slots[activeSlot] ?? { run: null, endingsFound: [] })
@@ -4559,6 +4636,9 @@ export function App() {
       ironTombstones: next.ironTombstones ?? cur?.ironTombstones ?? [],
       hellRoads: next.hellRoads ?? cur?.hellRoads ?? {},
       legacySeed: next.legacySeed ?? cur?.legacySeed ?? null,
+      fallenRun: next.fallenRun !== undefined ? next.fallenRun : (cur?.fallenRun ?? null),
+      v: 1,
+      seq: (saveSeqRef.current[slot] = (saveSeqRef.current[slot] ?? cur?.seq ?? 0) + 1),
     };
     if (merged.run) {
       // Round twenty-four: a notice never stacks on itself — the
@@ -4569,14 +4649,14 @@ export function App() {
       // Round twenty-eight: the same law covers the whole recording
       // layer — chronicle, journal, harbor word, and the Crier's
       // feed. One moment, one entry, at write time and on load.
-      merged.run = {
+      merged.run = reconcileGoldStats({
         ...merged.run,
         notices: dedupeNotices(merged.run.notices),
         chronicle: dedupeChronicle(merged.run.chronicle),
         journal: dedupeJournal(merged.run.journal),
         worldNotes: dedupeWorldNotes(merged.run.worldNotes),
         news: dedupeNews(merged.run.news),
-      };
+      });
       const before = new Set(cur?.feats ?? []);
       merged.feats = mergeFeats(merged.feats ?? [], merged.run);
       // Round nine: the moment an honor is first earned is a moment —
@@ -4604,20 +4684,23 @@ export function App() {
         );
       }
     }
-    setSlots((prev) => (prev ? { ...prev, [slot]: merged } : prev));
+    const compacted = compactSaveData(merged);
+    setSlots((prev) => (prev ? { ...prev, [slot]: compacted } : prev));
     // Round twenty-four: the leave-flush and the last-seen stamp ride
     // on every write — closing the tab, switching apps, or logging
     // off re-saves exactly this state, and the recap can honestly say
     // when the Warden was last here.
-    latestSaveRef.current = { slot, data: merged };
+    const serialized = JSON.stringify(compacted);
+    latestSaveRef.current = { slot, data: compacted, serialized };
     try {
       localStorage.setItem("vesskar_last_seen", String(Date.now()));
+      localStorage.setItem(`vesskar_backup_${slot}`, serialized);
       localStorage.setItem(
         `vesskar_saved_at_${slot}`,
         new Date().toLocaleString(),
       );
     } catch { /* private mode — autosave still rides the server write */ }
-    saveMutation.mutate({ slot, data: merged });
+    sendSave(slot, serialized);
   };
 
   const persistRun = (runState: GameState) => {
@@ -4638,7 +4721,7 @@ export function App() {
    *  page reads, to the hand that tapped, exactly like nothing
    *  happening at all. */
   const panelAct = (result: PanelResult) => {
-    if (!run) return;
+    if (!run || !claimTap("panel", run)) return;
     // Round thirty: panel deeds pay XP too — for what actually
     // changed (a quest closed, coin taken in a lump), never for the
     // tap itself.
@@ -4667,7 +4750,7 @@ export function App() {
    *  full dawn with every book settled. Death, if the pace brings
    *  it, is collected the same way as anywhere else. */
   const timedPanelAct = (result: PanelResult) => {
-    if (!run) return;
+    if (!run || !claimTap("timed-panel", run)) return;
     if (run.pendingEvent || run.arrestPending) {
       panelBlocked("Hunger & hearth");
       return;
@@ -4700,7 +4783,7 @@ export function App() {
   /** Round thirty-two: resolving a road encounter — a personal
    *  moment, settled on the Warden's own state alone. */
   const travelAct = (result: PanelResult) => {
-    if (!run) return;
+    if (!run || !claimTap("travel-panel", run)) return;
     persistRun(result.state);
     if (result.note) {
       setPanelResult({
@@ -4835,7 +4918,7 @@ export function App() {
    *  promises, years, or trade — and every purchase marks the day:
    *  once they've appeared to you, they've appeared. */
   const buyFromMerchant = (m: MerchantDef, stock: MerchantStock) => {
-    if (!run) return;
+    if (!run || !claimTap(`merchant:${m.id}:${stock.itemId}`, run)) return;
     if (run.pendingEvent) {
       panelBlocked(`✦ ${m.name}`);
       return;
@@ -4855,7 +4938,7 @@ export function App() {
     };
     let note = `${m.name} sells you the ${item.name}. ${m.farewell}`;
     if (stock.cost.kind === "gold") {
-      s = { ...s, gold: s.gold - item.price };
+      s = recordGoldFlow({ ...s, gold: s.gold - item.price }, -item.price);
     } else if (stock.cost.kind === "health") {
       s = { ...s, health: Math.max(1, s.health - stock.cost.amount) };
       note = `You pay ${stock.cost.amount} Health — a year, roughly, gone somewhere behind your eyes. ${note}`;
@@ -4900,7 +4983,7 @@ export function App() {
   /** Cargo trade: buy or sell crates where you stand, at the price
    *  the district, the faction, and the day agree on. */
   const tradeCargo = (goodId: string, side: "buy" | "sell", qty: number) => {
-    if (!run) return;
+    if (!run || !claimTap(`cargo:${goodId}:${side}:${qty}`, run)) return;
     if (run.pendingEvent) {
       panelBlocked("Fen's Cargo Exchange");
       return;
@@ -4911,7 +4994,7 @@ export function App() {
     if (side === "buy") {
       const total = price * qty;
       if (run.gold < total) return;
-      persistRun(logMoney({
+      persistRun(logMoney(recordGoldFlow({
         ...run,
         gold: run.gold - total,
         cargo: { ...run.cargo, [goodId]: (run.cargo[goodId] ?? 0) + qty },
@@ -4920,7 +5003,7 @@ export function App() {
           `Bought ${qty} × ${good.name} at ${price} gold the crate, here in ${districtById(run.district)?.name ?? "the harbor"}. ${good.blurb}`,
           ...run.notices,
         ].slice(0, 5),
-      }, "Trade", -total));
+      }, -total), "Trade", -total));
       pushToasts([{ text: `Bought ${qty} × ${good.name} — ${total} gold.`, tone: "dim" }]);
     } else {
       if ((run.cargo[goodId] ?? 0) < qty) return;
@@ -4928,7 +5011,7 @@ export function App() {
       const left = (cargo[goodId] ?? 0) - qty;
       if (left <= 0) delete cargo[goodId];
       else cargo[goodId] = left;
-      persistRun(logMoney({
+      persistRun(logMoney(recordGoldFlow({
         ...run,
         gold: run.gold + price * qty,
         cargo,
@@ -4937,7 +5020,7 @@ export function App() {
           `Sold ${qty} × ${good.name} at ${price} gold the crate. The harbor's hunger is a kind of weather; a good trader dresses for it.`,
           ...run.notices,
         ].slice(0, 5),
-      }, "Trade", price * qty));
+      }, price * qty), "Trade", price * qty));
       pushToasts([{ text: `Sold ${qty} × ${good.name} — +${price * qty} gold.`, tone: "good" }]);
     }
   };
@@ -5088,7 +5171,7 @@ export function App() {
         changes: applied.changes,
         actionLabel: job.name,
       });
-      pushToasts(consequenceToasts(applied.changes));
+      pushToasts(consequenceToasts(applied.changes, `you took the work: ${job.name}`));
     } else {
       setOutcome({
         text,
@@ -5914,7 +5997,7 @@ export function App() {
     // stages — its own record (karma, deeds, whispers bought in
     // life) is the braid the stages are judged by. An Iron Warden's
     // record is written too, but their road back is sealed.
-    setHellFallen({
+    const fallen: GameState = {
       ...finalState,
       r33: {
         ...finalState.r33,
@@ -5930,7 +6013,8 @@ export function App() {
               : "",
         },
       },
-    });
+    };
+    setHellFallen(fallen);
     setHellNote("");
     const record: PlayerDeathRecord = {
       name: finalState.wardenName || "The Unnamed Warden",
@@ -5952,6 +6036,7 @@ export function App() {
     };
     persist({
       run: null,
+      fallenRun: fallen,
       endingsFound: save.endingsFound,
       playerDeaths: [...(save.playerDeaths ?? []), record],
       hallOfWardens: [
@@ -6040,7 +6125,8 @@ export function App() {
     // The heir is a new person: their own answer on children, their
     // own policy (or none), their own Watch file. The world's book
     // carries; the personal book starts clean.
-    persist({ ...save, run: inheritLineBook(heir) });
+    persist({ ...save, run: inheritLineBook(heir), fallenRun: null });
+    setHellFallen(null);
     setEndingId(null);
     setOutcome(null);
     setScreen("game");
@@ -6059,7 +6145,8 @@ export function App() {
     const heir = namedHeirState(normalizeRun(lr), npcId);
     if (!heir) return;
     resolutionLockRef.current = "";
-    persist({ ...save, run: heir });
+    persist({ ...save, run: heir, fallenRun: null });
+    setHellFallen(null);
     setEndingId(null);
     setOutcome(null);
     setScreen("game");
@@ -6071,6 +6158,59 @@ export function App() {
    *  the ledger's hell-roads book as it is earned — the stages are
    *  the dead's own road, and no Iron oath is ever offered this
    *  door (the death screen seals it before this can be called). */
+  /** Version 38: the typed box stands on the death screen too.
+   *  Words spoken in the Undertide are never silently dropped:
+   *  a climb is attempted, anything else is written into the
+   *  fallen Warden's own chronicle and journal and answered. */
+  const submitDeathText = () => {
+    const text = deathText.trim();
+    if (!text) return;
+    const fallen = hellFallen ?? save?.fallenRun ?? null;
+    const wantsClimb = /\b(climb|attempt|stage|ascend|rise|return|walk the|go up)\b/i.test(text);
+    if (
+      fallen &&
+      wantsClimb &&
+      !fallen.r32?.iron &&
+      fallen.karma < 25 &&
+      fallen.r33.hell.stage < 7
+    ) {
+      setDeathText("");
+      attemptHellStage();
+      return;
+    }
+    if (fallen && save) {
+      const recorded: GameState = {
+        ...fallen,
+        chronicle: [
+          ...fallen.chronicle,
+          {
+            chapter: 3,
+            sceneTitle: "The Undertide",
+            action: `“${text}”`,
+            outcome: "Spoken in the drowned country, where the water keeps every word.",
+            freeform: true,
+          },
+        ],
+        journal: [
+          ...fallen.journal,
+          {
+            day: fallen.day,
+            title: "Words in the Undertide",
+            text: `“${text}” — said on the far shore, and kept.`,
+          },
+        ],
+      };
+      setHellFallen(recorded);
+      persist({ ...save, fallenRun: recorded });
+    }
+    setHellNote(
+      fallen?.r32?.iron
+        ? `“${text}” — the Iron oath seals the road back, but it does not seal your mouth. The drowned country heard you, and the chronicle keeps the words.`
+        : `“${text}” — the water takes the words and gives back silence, which in the Undertide counts as an answer. They are written in your chronicle, where the dead keep what matters.`,
+    );
+    setDeathText("");
+  };
+
   const attemptHellStage = () => {
     if (!hellFallen || !save) return;
     const res = attemptStage(hellFallen, Math.random);
@@ -6078,6 +6218,7 @@ export function App() {
     setHellNote(res.note);
     persist({
       ...save,
+      fallenRun: res.state,
       hellRoads: {
         ...(save.hellRoads ?? {}),
         [ironWardenKey(res.state)]: {
@@ -6115,6 +6256,7 @@ export function App() {
     persist({
       ...save,
       run: ghostRun,
+      fallenRun: null,
       hellRoads: {
         ...(save.hellRoads ?? {}),
         [ironWardenKey(fallen)]: {
@@ -6299,8 +6441,18 @@ export function App() {
       }
     }
     if (verdict.verdict === "acquitted") {
-      next = { ...next, heat: 15, bail: 0, bailDenied: false };
-      verdictLine = "acquitted — the book closed";
+      // Restitution acquits, but the coin still moves (Version 38).
+      const paid = Math.min(next.gold, verdict.fine);
+      next = { ...next, gold: next.gold - paid, heat: 15, bail: 0, bailDenied: false };
+      if (paid < verdict.fine) {
+        next = { ...next, sentence: 1 };
+        verdictLine = `acquitted on restitution of ${verdict.fine} gold (paid ${paid}) — the unpaid rest became a day in the Salt Cells`;
+      } else {
+        verdictLine =
+          verdict.fine > 0
+            ? `acquitted — restitution of ${verdict.fine} gold paid, the book closed`
+            : "acquitted — the book closed";
+      }
     } else if (verdict.verdict === "fined") {
       const paid = Math.min(next.gold, verdict.fine);
       next = { ...next, gold: next.gold - paid, heat: 30 };
@@ -6733,7 +6885,7 @@ export function App() {
       next: choice.next,
       actionLabel: choice.label,
     });
-    pushToasts(consequenceToasts([...changes, ...settled.changes]));
+    pushToasts(consequenceToasts([...changes, ...settled.changes], `you chose “${choice.label}”`));
     { const xt = xpToast(run, ticked); if (xt) pushToasts([xt]); }
     scrollTop();
   };
@@ -6879,7 +7031,7 @@ export function App() {
       actionLabel: choice.label,
       event: true,
     });
-    pushToasts(consequenceToasts([...changes, ...settled.changes]));
+    pushToasts(consequenceToasts([...changes, ...settled.changes], `you chose “${choice.label}”`));
     { const xt = xpToast(run, ticked); if (xt) pushToasts([xt]); }
     scrollTop();
   };
@@ -6894,6 +7046,9 @@ export function App() {
       // server matches a typed paraphrase against them before the
       // judge ever hears the action.
       choicesOnTable: Choice[];
+      /** Version 38: typed while an outcome waits — the authored
+       *  road onward (including "ENDING") survives the typed act. */
+      pendingNext?: string;
     }) => {
       const paragraphs = bodyText(args.sceneSnapshot, args.stateSnapshot);
       const st = args.stateSnapshot;
@@ -6933,9 +7088,9 @@ export function App() {
           ? `RIGHT NOW the Warden is under arrest, before the bench. Judge typed acts as an accused person's acts in a courtroom: pleas, outbursts, evidence, silence — the judge, the charge, and the room all hear it, and the bench remembers tone as well as words.`
           : "",
         st.onBail
-          ? `The Warden is OUT ON BAIL: a bond of ${st.bail} gold posted by ${st.bailBy === "self" ? "their own coin" : st.bailBy === "fen" ? "Fenwick Aldo, the fence" : st.bailBy === "temple" ? "the Bell Temple" : (CAST.find((c) => c.id === st.bailBy)?.name ?? "an ally")}${st.bailDebt > 0 ? `, and the Warden owes ${st.bailDebt} gold for it` : ""}. Bail debts are remembered — by the poster, by the court, and by anyone deciding whether the Warden's word is good.`
+          ? `The Warden is OUT ON BAIL: a bond of ${st.bail} gold posted by ${st.bailBy === "self" ? "their own coin" : st.bailBy === "fen" ? "Fenwick Aldo, the fence" : st.bailBy === "temple" ? "the Bell Temple" : publicName(st, st.bailBy as NpcId)}${st.bailDebt > 0 ? `, and the Warden owes ${st.bailDebt} gold for it` : ""}. Bail debts are remembered — by the poster, by the court, and by anyone deciding whether the Warden's word is good.`
           : "",
-        `Crew standing: the Warden's rank in their own crew is ${rankOf(st).name} — the harbor addresses them as ${addressOf(st)}.${st.clan.length ? ` Clan sworn beyond the active allies: ${st.clan.map((id) => CAST.find((c) => c.id === id)?.name ?? id).join(", ")}.` : " No wider clan sworn yet."}${st.control.length ? ` Turf the crew holds: ${st.control.join(", ")}.` : ""}${st.warsWon + st.warsLost > 0 ? ` Wars: ${st.warsWon} won, ${st.warsLost} lost.` : ""}${["guild", "ledger", "temple"].filter((f) => st.flags.includes(`joined_${f}`)).length ? ` The Warden has signed with: ${["guild", "ledger", "temple"].filter((f) => st.flags.includes(`joined_${f}`)).join(", ")} — houses react to a signed Warden accordingly.` : ""}`,
+        `Crew standing: the Warden's rank in their own crew is ${rankOf(st).name} — the harbor addresses them as ${addressOf(st)}.${st.clan.length ? ` Clan sworn beyond the active allies: ${st.clan.map((id) => publicName(st, id)).join(", ")}.` : " No wider clan sworn yet."}${st.control.length ? ` Turf the crew holds: ${st.control.join(", ")}.` : ""}${st.warsWon + st.warsLost > 0 ? ` Wars: ${st.warsWon} won, ${st.warsLost} lost.` : ""}${["guild", "ledger", "temple"].filter((f) => st.flags.includes(`joined_${f}`)).length ? ` The Warden has signed with: ${["guild", "ledger", "temple"].filter((f) => st.flags.includes(`joined_${f}`)).join(", ")} — houses react to a signed Warden accordingly.` : ""}`,
         st.flags.filter((f) => f.startsWith("owes_")).length
           ? `Outstanding promises owed to mysterious strangers: ${st.flags.filter((f) => f.startsWith("owes_")).join(", ")}. The strangers collect in their own time and coin.`
           : "",
@@ -7035,8 +7190,8 @@ export function App() {
         relationships: CAST.map((c) => ({
           npc: c.id,
           name: args.stateSnapshot.dead.includes(c.id)
-            ? `${c.name} (DEAD)`
-            : c.name,
+            ? `${publicName(args.stateSnapshot, c.id)} (DEAD)`
+            : publicName(args.stateSnapshot, c.id),
           value: args.stateSnapshot.relationships[c.id] ?? 0,
         })),
         factions: (Object.keys(FACTION_NAMES) as FactionId[]).map((f) => ({
@@ -7061,13 +7216,32 @@ export function App() {
       // ledger entry like any clicked choice — and nothing else.
       if (result.matchedChoiceId) {
         const choice = args.sceneSnapshot.choices.find(
-          (c) => c.id === result.matchedChoiceId,
+          (c) =>
+            c.id === result.matchedChoiceId &&
+            (!c.visibleWhen || c.visibleWhen(args.stateSnapshot)),
         );
-        if (choice) {
-          setFreeText("");
-          chooseOption(choice);
+        if (!choice) {
+          // A match that names no choice on the table consumes
+          // nothing: the words stay in the box, the moment stays
+          // unspent, and the Warden is told plainly.
+          setFreeError(
+            "The harbor heard you, but that move isn't on this table — nothing was spent. Reword it, or pick a choice above.",
+          );
           return;
         }
+        if (
+          !run ||
+          run.decisions !== args.stateSnapshot.decisions ||
+          run.sceneId !== args.stateSnapshot.sceneId
+        ) {
+          setFreeError(
+            "That moment has already been acted in — the harbor has moved on from where you stood when you typed it. Type your next move from where you stand now.",
+          );
+          return;
+        }
+        setFreeText("");
+        chooseOption(choice);
+        return;
       }
       if (!save) return;
       // One typed act, one resolution: a snapshot already resolved
@@ -7134,10 +7308,15 @@ export function App() {
         text: result.narration,
         changes: [...changes, ...settled.changes],
         worldNote: result.worldNote || undefined,
-        next: args.sceneSnapshot.defaultNext,
+        next: args.pendingNext ?? args.sceneSnapshot.defaultNext,
         actionLabel: "Your own move",
       });
-      pushToasts(consequenceToasts([...changes, ...settled.changes]));
+      pushToasts(
+        consequenceToasts(
+          [...changes, ...settled.changes],
+          `of what you typed: “${args.actionText.length > 80 ? `${args.actionText.slice(0, 80)}…”` : args.actionText}”`,
+        ),
+      );
       { const xt = xpToast(args.stateSnapshot, ticked); if (xt) pushToasts([xt]); }
       setFreeText("");
       scrollTop();
@@ -7145,7 +7324,7 @@ export function App() {
   });
 
   const submitFreeform = () => {
-    if (!run || !scene) return;
+    if (!run || !scene || freeformMutation.isPending) return;
     const text = freeText.trim();
     if (!text) {
       setFreeError("Type what you do or say — anything at all. The harbor will answer.");
@@ -7184,6 +7363,7 @@ export function App() {
       sceneSnapshot: scene,
       stateSnapshot: run,
       choicesOnTable,
+      pendingNext: outcome ? outcome.next : undefined,
     });
   };
 
@@ -7205,19 +7385,11 @@ export function App() {
         {flavor ??
           "Bribe them. Confess. Set something on fire. Propose marriage. Type it — the harbor will judge the actual deed."}
       </p>
-      <textarea
+      <FreeformTextarea
         id={`freeform-input-${idSuffix}`}
-        {...FIELDS.resolveFreeform.playerAction}
+        run={run}
         value={freeText}
-        onChange={(e) => setFreeText(e.target.value)}
-        rows={4}
-        placeholder={
-          run
-            ? (freeformExamples(run)[freeExampleIdx % Math.max(1, freeformExamples(run).length)] ??
-              "I tell Sella, in front of everyone, that…")
-            : "I tell Sella, in front of everyone, that…"
-        }
-        className="mt-3 w-full rounded-lg border border-[var(--border)] bg-[var(--bg)] px-3 py-2 text-[16px] leading-relaxed"
+        onChange={setFreeText}
       />
       <p className="mt-1.5 text-xs leading-relaxed text-[var(--dim)]">
         The examples in the box are drawn from where you stand right
@@ -7234,7 +7406,7 @@ export function App() {
         type="button"
         disabled={freeformMutation.isPending}
         onClick={submitFreeform}
-        className="font-display mt-3 min-h-11 w-full rounded-lg bg-[var(--accent)] px-4 py-2.5 text-xs font-bold tracking-widest text-[#101216] uppercase disabled:opacity-60"
+        className="font-display mt-3 min-h-11 w-full rounded-lg bg-[var(--accent)] px-4 py-2.5 text-xs font-bold tracking-widest text-[var(--on-accent)] uppercase disabled:opacity-60"
       >
         {freeformMutation.isPending
           ? "The harbor holds its breath…"
@@ -7291,7 +7463,7 @@ export function App() {
 
   // ---------------- Expansion handlers ----------------
 
-  const toggleAlly = (npcId: NpcId) => {
+  const toggleAlly = useCallback((npcId: NpcId) => {
     if (!run) return;
     if (run.allies.includes(npcId)) {
       const loyalty = { ...run.loyalty };
@@ -7335,7 +7507,9 @@ export function App() {
         },
       ]);
     }
-  };
+    // persistRun/pushToasts are recreated with these same inputs.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [run, save, settings]);
 
   /** Win a wavering ally back — or pay the other price. Retaliation is
    *  handled from the cast panel when a betrayal flag exists. */
@@ -7386,7 +7560,7 @@ export function App() {
     }
   };
 
-  const retaliate = (npcId: NpcId, mode: "ruin" | "hunt") => {
+  const retaliate = useCallback((npcId: NpcId, mode: "ruin" | "hunt") => {
     if (!run || !hasFlag(run, `betrayed_by_${npcId}`) || run.dead.includes(npcId)) return;
     const npc = CAST.find((c) => c.id === npcId);
     if (mode === "ruin") {
@@ -7422,7 +7596,8 @@ export function App() {
         ].slice(0, 5),
       });
     }
-  };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [run, save]);
 
   /** Sleep until dawn at home: fatigue clears, the body mends (deeper
    *  with the Temple's favor and a real house around you), injuries tick
@@ -7822,7 +7997,7 @@ export function App() {
   };
 
   const buyItem = (itemId: string) => {
-    if (!run) return;
+    if (!run || !claimTap(`buy:${itemId}`, run)) return;
     const item = itemById(itemId);
     if (!item) return;
     const price = buyPrice(run, item);
@@ -7831,13 +8006,16 @@ export function App() {
     // Round thirty-two: bought food is stamped with its spoiling
     // dawn the moment it changes hands.
     persistRun(
-      stampFood(
-        {
-          ...run,
-          gold: run.gold - price,
-          inventory: { ...run.inventory, [itemId]: (run.inventory[itemId] ?? 0) + 1 },
-        },
-        itemId,
+      recordGoldFlow(
+        stampFood(
+          {
+            ...run,
+            gold: run.gold - price,
+            inventory: { ...run.inventory, [itemId]: (run.inventory[itemId] ?? 0) + 1 },
+          },
+          itemId,
+        ),
+        -price,
       ),
     );
   };
@@ -7857,14 +8035,15 @@ export function App() {
   };
 
   const sellItem = (itemId: string) => {
-    if (!run) return;
+    if (!run || !claimTap(`sell:${itemId}`, run)) return;
     const item = itemById(itemId);
     if (!item || (run.inventory[itemId] ?? 0) <= 0) return;
     const inventory = { ...run.inventory };
     const qty = (inventory[itemId] ?? 0) - 1;
     if (qty <= 0) delete inventory[itemId];
     else inventory[itemId] = qty;
-    persistRun({ ...run, gold: run.gold + sellPrice(run, item), inventory });
+    const price = sellPrice(run, item);
+    persistRun(recordGoldFlow({ ...run, gold: run.gold + price, inventory }, price));
   };
 
   const useItem = (itemId: string) => {
@@ -8059,6 +8238,22 @@ export function App() {
             seal, and how sharp the city's teeth are allowed to be.
           </p>
 
+          <div className="mt-5">
+            <SubNav
+              label="New Warden steps"
+              value={setupStep}
+              onChange={(id) => setSetupStep(id as typeof setupStep)}
+              tabs={[
+                ["name", "1 · Name & identity"],
+                ["past", "2 · Your past"],
+                ["terms", "3 · Difficulty & bargains"],
+                ["opening", "4 · Seed & opening"],
+              ]}
+            />
+          </div>
+
+          {setupStep === "name" && (
+          <>
           <section className="mt-6 rounded-xl border border-[var(--border)] bg-[var(--surface)] p-4">
             <label
               htmlFor="warden-name"
@@ -8186,11 +8381,31 @@ export function App() {
             </p>
           </section>
 
+          </>
+          )}
+
+          {setupStep === "past" && (
+          <>
           <h2 className="font-display mt-6 text-sm font-bold tracking-widest uppercase">
             Your past — the life the harbor already knows
           </h2>
+          <label className="sr-only" htmlFor="past-search">Search pasts</label>
+          <input
+            id="past-search"
+            type="search"
+            value={setupPastQuery}
+            onChange={(e) => { setSetupPastQuery(e.target.value); setSetupPastShown(4); }}
+            placeholder="Search pasts…"
+            className="mt-3 w-full rounded-lg border border-[var(--border)] bg-[var(--surface)] px-3 py-2.5 text-[15px]"
+          />
           <div className="mt-3 space-y-3">
-            {PASTS.map((past) => {
+            {PASTS.filter(
+              (past) =>
+                setupPastQuery.trim() === "" ||
+                `${past.name} ${past.epithet} ${past.desc}`
+                  .toLowerCase()
+                  .includes(setupPastQuery.trim().toLowerCase()),
+            ).slice(0, setupPastShown).map((past) => {
               const picked = setupPast?.id === past.id;
               return (
                 <section
@@ -8225,6 +8440,29 @@ export function App() {
             })}
           </div>
 
+          {PASTS.filter(
+            (past) =>
+              setupPastQuery.trim() === "" ||
+              `${past.name} ${past.epithet} ${past.desc}`
+                .toLowerCase()
+                .includes(setupPastQuery.trim().toLowerCase()),
+          ).length > setupPastShown && (
+            <button
+              type="button"
+              onClick={() => setSetupPastShown((n) => n + 4)}
+              className="font-display mt-3 min-h-10 rounded-lg border border-[var(--border)] px-4 py-2 text-[11px] font-semibold tracking-widest uppercase"
+            >
+              Show more pasts (
+              {PASTS.filter(
+                (past) =>
+                  setupPastQuery.trim() === "" ||
+                  `${past.name} ${past.epithet} ${past.desc}`
+                    .toLowerCase()
+                    .includes(setupPastQuery.trim().toLowerCase()),
+              ).length - setupPastShown}{" "}
+              more)
+            </button>
+          )}
           <section
             className={`mt-3 rounded-xl border-2 bg-[var(--surface)] p-4 ${
               setupPastCustom ? "border-[var(--accent)]" : "border-dashed border-[var(--border)]"
@@ -8295,6 +8533,11 @@ export function App() {
             )}
           </section>
 
+          </>
+          )}
+
+          {setupStep === "terms" && (
+          <>
           <h2 className="font-display mt-6 text-sm font-bold tracking-widest uppercase">
             How sharp are the city's teeth?
           </h2>
@@ -8323,33 +8566,6 @@ export function App() {
             })}
           </div>
 
-          <section className="mt-6 rounded-xl border border-[var(--border)] bg-[var(--surface)] p-4">
-            <label
-              htmlFor="opening-picker"
-              className="font-display text-xs font-semibold tracking-widest uppercase"
-            >
-              🌅 The opening — how this Warden's story begins
-            </label>
-            <p className="mt-1.5 text-sm leading-relaxed text-[var(--dim)]">
-              Twenty-six beginnings stand in the forge, each anchored in the orbit
-              of one of the harbor's own — a person, a place, a debt, a rumor —
-              each with its own district, its own first thread, and its own weather.
-              Every thread leads somewhere real. Choose one, or let the harbor choose.
-            </p>
-            <select
-              id="opening-picker"
-              value={setupOpeningId}
-              onChange={(e) => setSetupOpeningId(e.target.value)}
-              className="mt-3 w-full rounded-lg border border-[var(--border)] bg-[var(--surface)] px-3 py-2 text-sm"
-            >
-              <option value="">Let the harbor choose</option>
-              {OPENINGS.map((o) => (
-                <option key={o.id} value={o.id}>
-                  {o.title} — {o.forgeLine ?? o.beganLine}
-                </option>
-              ))}
-            </select>
-          </section>
 
           {save?.legacySeed && (
             <section className={`mt-6 rounded-xl border-2 bg-[var(--surface)] p-4 ${setupLegacy ? "border-[var(--accent)]" : "border-[var(--border)]"}`}>
@@ -8425,6 +8641,39 @@ export function App() {
             </button>
           </section>
 
+          </>
+          )}
+
+          {setupStep === "opening" && (
+          <>
+          <section className="mt-6 rounded-xl border border-[var(--border)] bg-[var(--surface)] p-4">
+            <label
+              htmlFor="opening-picker"
+              className="font-display text-xs font-semibold tracking-widest uppercase"
+            >
+              🌅 The opening — how this Warden's story begins
+            </label>
+            <p className="mt-1.5 text-sm leading-relaxed text-[var(--dim)]">
+              Twenty-six beginnings stand in the forge, each anchored in the orbit
+              of one of the harbor's own — a person, a place, a debt, a rumor —
+              each with its own district, its own first thread, and its own weather.
+              Every thread leads somewhere real. Choose one, or let the harbor choose.
+            </p>
+            <select
+              id="opening-picker"
+              value={setupOpeningId}
+              onChange={(e) => setSetupOpeningId(e.target.value)}
+              className="mt-3 w-full rounded-lg border border-[var(--border)] bg-[var(--surface)] px-3 py-2 text-sm"
+            >
+              <option value="">Let the harbor choose</option>
+              {OPENINGS.map((o) => (
+                <option key={o.id} value={o.id}>
+                  {o.title} — {o.forgeLine ?? o.beganLine}
+                </option>
+              ))}
+            </select>
+          </section>
+
           <section className="mt-6 rounded-xl border border-[var(--border)] bg-[var(--surface)] p-4">
             <label
               htmlFor="harbor-seed"
@@ -8486,6 +8735,36 @@ export function App() {
             </section>
           )}
 
+          </>
+          )}
+
+          <div className="mt-6 flex gap-2">
+            <button
+              type="button"
+              disabled={setupStep === "name"}
+              onClick={() =>
+                setSetupStep(
+                  setupStep === "opening" ? "terms" : setupStep === "terms" ? "past" : "name",
+                )
+              }
+              className="font-display min-h-11 flex-1 rounded-xl border border-[var(--border)] px-4 py-2 text-xs font-semibold tracking-widest uppercase disabled:opacity-40"
+            >
+              ← Back a step
+            </button>
+            <button
+              type="button"
+              disabled={setupStep === "opening"}
+              onClick={() =>
+                setSetupStep(
+                  setupStep === "name" ? "past" : setupStep === "past" ? "terms" : "opening",
+                )
+              }
+              className="font-display min-h-11 flex-1 rounded-xl border border-[var(--accent)] px-4 py-2 text-xs font-bold tracking-widest uppercase disabled:opacity-40"
+            >
+              Next step →
+            </button>
+          </div>
+
           <button
             type="button"
             disabled={!setupPast && !(setupPastCustom && setupPastCustom.text.trim().length >= 10)}
@@ -8526,8 +8805,19 @@ export function App() {
             sets your starting strengths and the skill tree you'll grow
             along.
           </p>
-          <div className="mt-6 space-y-4">
-            {CLASSES.map((cls) => (
+          <div className="mt-5">
+            <SubNav
+              label="Classes"
+              value={classPick || CLASSES[0]?.id || ""}
+              onChange={(id) => { setClassPick(id); setClassSkillsOpen(false); }}
+              tabs={[
+                ...CLASSES.map((c) => [c.id, c.name] as [string, string]),
+                ["forge", "⚒ Forge your own"] as [string, string],
+              ]}
+            />
+          </div>
+          <div className="mt-4 space-y-4">
+            {CLASSES.filter((cls) => cls.id === (classPick || CLASSES[0]?.id)).map((cls) => (
               <section
                 key={cls.id}
                 className="rounded-xl border border-[var(--border)] bg-[var(--surface)] p-4"
@@ -8541,9 +8831,19 @@ export function App() {
                 <p className="font-display mt-3 text-[11px] font-semibold tracking-widest uppercase">
                   Starts with · {cls.startText}
                 </p>
-                <p className="mt-1 text-xs text-[var(--dim)]">
-                  Skill tree: {cls.skills.map((s) => s.name).join(" · ")}
-                </p>
+                <button
+                  type="button"
+                  aria-expanded={classSkillsOpen}
+                  onClick={() => setClassSkillsOpen((v) => !v)}
+                  className="font-display mt-2 min-h-9 rounded-lg border border-[var(--border)] px-3 py-1.5 text-[11px] font-semibold tracking-widest uppercase"
+                >
+                  {classSkillsOpen ? "Hide the skill tree" : `See the skill tree (${cls.skills.length} skills)`}
+                </button>
+                {classSkillsOpen && (
+                  <p className="mt-2 text-xs leading-relaxed text-[var(--dim)]">
+                    Skill tree: {cls.skills.map((s) => s.name).join(" · ")}
+                  </p>
+                )}
                 <button
                   type="button"
                   onClick={() => pickClass(cls)}
@@ -8553,9 +8853,10 @@ export function App() {
                 </button>
               </section>
             ))}
+            {classPick === "forge" && (
             <section className="rounded-xl border-2 border-dashed border-[var(--accent)] bg-[var(--surface)] p-4">
               <h2 className="font-display text-xl font-bold">Forge your own build</h2>
-              <p className="text-sm text-[var(--accent)] italic">None of the four is you? Then build the Warden who is.</p>
+              <p className="text-sm text-[var(--accent)] italic">None of the named paths is you? Then build the Warden who is.</p>
               <p className="mt-2 text-[15px] leading-relaxed">
                 Name your own path, spend a fixed pool of points across
                 the same strengths the presets draw from, and take up to
@@ -8585,6 +8886,7 @@ export function App() {
                 </p>
               )}
             </section>
+            )}
           </div>
           <button
             type="button"
@@ -8628,6 +8930,8 @@ export function App() {
         <SafeAreaTopScrim backgroundColor="var(--bg)" />
         <main ref={mainRef} className="mx-auto max-w-2xl px-4 pt-safe pb-10">
           <img
+            loading="lazy"
+            decoding="async"
             src={chapter3Img}
             alt="The bell tower above a storm-flooded square, crowds with torches below"
             className="mt-4 aspect-[16/8] w-full rounded-xl object-cover"
@@ -8695,7 +8999,7 @@ export function App() {
                       className="flex items-baseline justify-between text-sm"
                     >
                       <span>
-                        {npc.name}
+                        {publicName(lastRun, npc.id)}
                         {lastRun.dead.includes(npc.id) ? " †" : ""}
                       </span>
                       <span className="text-[var(--dim)]">
@@ -8721,7 +9025,7 @@ export function App() {
                       const npc = CAST.find((c) => c.id === d.npcId);
                       return (
                         <li key={d.npcId} className="text-sm leading-relaxed">
-                          <strong>{npc?.name ?? d.npcId}</strong> — day {d.day}.{" "}
+                          <strong>{npc ? publicName(lastRun, npc.id) : d.npcId}</strong> — day {d.day}.{" "}
                           {d.cause}. The bell tolled, and the story went on
                           without them — which is its own kind of consequence.
                         </li>
@@ -8798,6 +9102,8 @@ export function App() {
         <SafeAreaTopScrim backgroundColor="var(--bg)" />
         <main ref={mainRef} className="mx-auto max-w-2xl px-4 pt-safe pb-10">
           <img
+            loading="lazy"
+            decoding="async"
             src={chapter3Img}
             alt="The bell tower above a storm-flooded square, crowds with torches below"
             className="mt-4 aspect-[16/8] w-full rounded-xl object-cover"
@@ -8915,6 +9221,35 @@ export function App() {
                 inheritance law, below; or <strong>begin again</strong> as a new
                 soul entirely.
               </p>
+              <div className="mt-4 rounded-xl border border-dashed border-[var(--accent)] bg-[var(--surface)] p-4">
+                <label htmlFor="death-freeform" className="font-display text-xs font-semibold tracking-widest uppercase">
+                  …or speak / act in your own words
+                </label>
+                <p className="mt-1 text-sm text-[var(--dim)]">
+                  Even here. Say you climb, and the stage is attempted.
+                  Say anything else, and the drowned country keeps it in
+                  your chronicle — nothing typed here is dropped.
+                </p>
+                <textarea
+                  id="death-freeform"
+                  value={deathText}
+                  onChange={(e) => setDeathText(e.target.value)}
+                  rows={3}
+                  placeholder="I climb. / Tell them I kept my word. / …"
+                  className="mt-3 w-full rounded-lg border border-[var(--border)] bg-[var(--bg)] px-3 py-2 text-[16px] leading-relaxed"
+                />
+                <button
+                  type="button"
+                  disabled={!deathText.trim()}
+                  onClick={submitDeathText}
+                  className="font-display mt-3 min-h-11 w-full rounded-lg bg-[var(--accent)] px-4 py-2.5 text-xs font-bold tracking-widest text-[var(--on-accent)] uppercase disabled:opacity-50"
+                >
+                  Speak it in the Undertide
+                </button>
+                {hellNote && (
+                  <p className="mt-3 text-sm leading-relaxed italic" role="status">{hellNote}</p>
+                )}
+              </div>
               {lastRun.r32?.iron ? (
                 <p className="mt-3 text-sm leading-relaxed">
                   <strong>The Iron oath seals the first road.</strong>{" "}
@@ -8964,11 +9299,6 @@ export function App() {
                       );
                     })}
                   </ol>
-                  {hellNote && (
-                    <p className="mt-3 rounded-lg border border-[var(--border)] bg-[var(--surface-alt)] px-3 py-2 text-sm leading-relaxed">
-                      {hellNote}
-                    </p>
-                  )}
                   {hellFallen.r33.hell.stage < 7 ? (
                     <>
                       <p className="mt-3 text-sm leading-relaxed">
@@ -9275,7 +9605,7 @@ export function App() {
             <SubNav
               label="Honors sections"
               value={honorsFilter}
-              onChange={setHonorsFilter}
+              onChange={(id) => { setHonorsFilter(id); setHonorsShown(15); }}
               tabs={[
                 ["all", `All honors · ${earnedHonors.size} of ${ACHIEVEMENTS.length} earned`],
                 ["waiting", `🎁 Waiting to claim · ${unclaimedHonors.length}`],
@@ -9413,9 +9743,18 @@ export function App() {
                   {inCatAll.length + secretHere.length}
                 </h2>
                 <ul className="mt-1">
-                  {inCat.map(honorRow)}
+                  {inCat.slice(0, honorsShown).map(honorRow)}
                   {secretRows.map(honorRow)}
                 </ul>
+                {inCat.length > honorsShown && (
+                  <button
+                    type="button"
+                    onClick={() => setHonorsShown((n) => n + 15)}
+                    className="font-display mt-2 min-h-10 rounded-lg border border-[var(--border)] px-4 py-2 text-[11px] font-semibold tracking-widest uppercase"
+                  >
+                    Show more ({inCat.length - honorsShown} more in {cat})
+                  </button>
+                )}
               </section>
             );
           })}
@@ -9468,11 +9807,11 @@ export function App() {
             <SubNav
               label="Codex sections"
               value={codexSub}
-              onChange={(id) => setCodexSub(id as typeof codexSub)}
+              onChange={(id) => { setCodexSub(id as typeof codexSub); setCodexShown(15); }}
               tabs={[
                 ["guide", "📖 The world guide"],
                 ["story", "🧭 Your story & details"],
-                ["people", `👥 The souls · ${CAST.length}`],
+                ["people", `👥 The souls · ${CAST.filter((c) => c.id !== "cassian" || cassianDiscovered(codexState)).length}`],
                 ["dead", `⚰ The dead · ${run?.deaths.length ?? 0}`],
                 ["lore", "🏛 Hall, pages & the Library doors"],
               ]}
@@ -9629,7 +9968,7 @@ export function App() {
                 these stories on their first night.
               </p>
               <ul className="space-y-3">
-                {[...(save?.hallOfWardens ?? [])].reverse().map((h, i) => (
+                {[...(save?.hallOfWardens ?? [])].reverse().slice(0, codexShown).map((h, i) => (
                   <li key={`${h.name}-${h.day}-${i}`} className="border-b border-[var(--border)] pb-2 last:border-0">
                     <p className="text-sm font-semibold">
                       {h.name}{" "}
@@ -9658,7 +9997,7 @@ export function App() {
                 this ledger for every Warden it will ever hold.
               </p>
               <div className="space-y-4">
-                {(save?.lorePages ?? []).map((pid) => {
+                {(save?.lorePages ?? []).slice(0, codexShown).map((pid) => {
                   const page = loreById(pid);
                   if (!page) return null;
                   return (
@@ -9693,7 +10032,7 @@ export function App() {
                   setLibraryTab("journal");
                   setScreen("library");
                 }}
-                className="font-display min-h-11 w-full rounded-lg bg-[var(--accent)] px-4 py-2.5 text-xs font-bold tracking-widest text-[#101216] uppercase"
+                className="font-display min-h-11 w-full rounded-lg bg-[var(--accent)] px-4 py-2.5 text-xs font-bold tracking-widest text-[var(--on-accent)] uppercase"
               >
                 📖 Open the journal book
               </button>
@@ -9706,7 +10045,7 @@ export function App() {
                 ⚰ The memorial roll — {run.deaths.length} dead, and remembered
               </h2>
               <ul className="space-y-2">
-                {run.deaths.map((d) => {
+                {run.deaths.slice(0, codexShown).map((d) => {
                   const npc = CAST.find((c) => c.id === d.npcId);
                   return (
                     <li key={d.npcId} className="text-sm leading-relaxed">
@@ -9770,7 +10109,7 @@ export function App() {
                   setLibraryTab("tree");
                   setScreen("library");
                 }}
-                className="font-display min-h-11 w-full rounded-lg bg-[var(--accent)] px-4 py-2.5 text-xs font-bold tracking-widest text-[#101216] uppercase"
+                className="font-display min-h-11 w-full rounded-lg bg-[var(--accent)] px-4 py-2.5 text-xs font-bold tracking-widest text-[var(--on-accent)] uppercase"
               >
                 🌳 Open the family tree
               </button>
@@ -9829,7 +10168,7 @@ export function App() {
                 setLibraryTab("endings");
                 setScreen("library");
               }}
-              className="font-display min-h-11 w-full rounded-lg bg-[var(--accent)] px-4 py-2.5 text-xs font-bold tracking-widest text-[#101216] uppercase"
+              className="font-display min-h-11 w-full rounded-lg bg-[var(--accent)] px-4 py-2.5 text-xs font-bold tracking-widest text-[var(--on-accent)] uppercase"
             >
               ⚑ Open the endings
             </button>
@@ -9851,6 +10190,21 @@ export function App() {
                 empty — the best state a roll can be in, and the one
                 Vesskar works hardest to end.
               </p>
+            )}
+          {(codexSub === "dead" || codexSub === "lore") &&
+            Math.max(
+              run?.deaths.length ?? 0,
+              (save.playerDeaths ?? []).length,
+              (save?.hallOfWardens ?? []).length,
+              (save?.lorePages ?? []).length,
+            ) > codexShown && (
+              <button
+                type="button"
+                onClick={() => setCodexShown((n) => n + 15)}
+                className="font-display mt-4 min-h-10 rounded-lg border border-[var(--border)] px-4 py-2 text-[11px] font-semibold tracking-widest uppercase"
+              >
+                Show more
+              </button>
             )}
 
         </main>
@@ -9984,14 +10338,20 @@ export function App() {
     return (
       <div className="min-h-screen bg-[var(--bg)] text-[var(--text)]">
         <SafeAreaTopScrim backgroundColor="var(--bg)" />
-        <HelpScreen onBack={() => setScreen(helpFrom)} />
+        <Suspense fallback={<ModeLoading label="Help" />}>
+          <HelpScreen onBack={() => setScreen(helpFrom)} />
+        </Suspense>
       </div>
     );
   }
 
   // ---------------- Creator Mode ----------------
   if (screen === "creator") {
-    return <CreatorMode onBack={() => setScreen("title")} />;
+    return (
+      <Suspense fallback={<ModeLoading label="Creator Mode" />}>
+        <CreatorMode onBack={() => setScreen("title")} />
+      </Suspense>
+    );
   }
 
   // ---------------- Multiplayer (shared worlds) ----------------
@@ -9999,7 +10359,9 @@ export function App() {
     return (
       <div className="min-h-screen bg-[var(--bg)] text-[var(--text)]">
         <SafeAreaTopScrim backgroundColor="var(--bg)" />
-        <MultiplayerMode onBack={() => setScreen("title")} />
+        <Suspense fallback={<ModeLoading label="Shared worlds" />}>
+          <MultiplayerMode onBack={() => setScreen("title")} />
+        </Suspense>
       </div>
     );
   }
@@ -10022,8 +10384,27 @@ export function App() {
             Kept per player on this device, and they follow you across
             every ledger, every shared world, and Creator Mode.
           </p>
-          <SettingsPanel settings={settings} setSettings={setSettings} />
-          {run && (
+          <div className="mt-4">
+            <SubNav
+              label="Settings sections"
+              value={settingsView}
+              onChange={(id) => setSettingsView(id as typeof settingsView)}
+              tabs={[
+                ["display", "Display & reading"],
+                ["gameplay", "Gameplay"],
+                ["confirm", "Confirmations"],
+                ["mutes", "Message mutes"],
+              ]}
+            />
+          </div>
+          <SettingsPanel settings={settings} setSettings={setSettings} view={settingsView} />
+          {settingsView === "mutes" && !run && (
+            <p className="mt-4 text-[15px] leading-relaxed text-[var(--dim)]">
+              Message mutes belong to a living Warden's inbox. Start or
+              continue a run, and every soul's switch will be here.
+            </p>
+          )}
+          {settingsView === "mutes" && run && (
             <section className="mt-6 rounded-xl border border-[var(--border)] bg-[var(--surface)] p-4">
               <h2 className="font-display text-xs font-semibold tracking-widest uppercase">
                 📱 Message mutes — this Warden's inbox
@@ -10033,8 +10414,22 @@ export function App() {
                 shared world this Warden walks. The same switch lives in each
                 thread in the Harbor inbox; either door works.
               </p>
+              <label className="sr-only" htmlFor="mute-search">Search message mutes</label>
+              <input
+                id="mute-search"
+                type="search"
+                value={muteQuery}
+                onChange={(e) => setMuteQuery(e.target.value)}
+                placeholder="Search souls…"
+                className="mt-3 w-full rounded-lg border border-[var(--border)] bg-[var(--bg)] px-3 py-2 text-[15px]"
+              />
               <div className="mt-3 flex flex-wrap gap-2">
-                {CAST.filter((c) => !run.dead.includes(c.id)).map((c) => {
+                {CAST.filter(
+                  (c) =>
+                    !run.dead.includes(c.id) &&
+                    (muteQuery.trim() === "" ||
+                      publicName(run, c.id).toLowerCase().includes(muteQuery.trim().toLowerCase())),
+                ).map((c) => {
                   const muted = run.r33.muted.includes(c.id);
                   return (
                     <button
@@ -10044,13 +10439,15 @@ export function App() {
                       onClick={() => persistRun(setMuted(run, c.id, !muted))}
                       className={`min-h-9 rounded-lg border px-3 py-1.5 text-sm ${muted ? "border-[var(--danger)] text-[var(--danger)]" : "border-[var(--border)]"}`}
                     >
-                      {c.name} {muted ? "· muted" : "· hearing"}
+                      {publicName(run, c.id)} {muted ? "· muted" : "· hearing"}
                     </button>
                   );
                 })}
               </div>
             </section>
           )}
+          {settingsView === "gameplay" && (
+          <>
           <button
             type="button"
             onClick={() => setScreen("tutorial")}
@@ -10072,6 +10469,8 @@ export function App() {
             Every system, where it lives, and what it does — written for a
             first-time Warden, replayable any time.
           </p>
+          </>
+          )}
         </main>
       </div>
     );
@@ -10099,14 +10498,27 @@ export function App() {
             back whenever the harbor gets confusing — it will be here,
             under Settings, for the whole of your Wardenship.
           </p>
-          <div className="mt-6 space-y-4">
-            {TUTORIAL_SECTIONS.map((sec, i) => (
+          <div className="mt-5">
+            <SubNav
+              label="Tutorial sections"
+              value={String(Math.min(tutorialStep, TUTORIAL_SECTIONS.length - 1))}
+              onChange={(id) => setTutorialStep(Number(id))}
+              tabs={TUTORIAL_SECTIONS.map(
+                (sec, i) => [String(i), `${i + 1}. ${sec.title}`] as [string, string],
+              )}
+            />
+          </div>
+          {(() => {
+            const i = Math.min(tutorialStep, TUTORIAL_SECTIONS.length - 1);
+            const sec = TUTORIAL_SECTIONS[i];
+            if (!sec) return null;
+            return (
               <section
                 key={sec.id}
-                className="rounded-xl border border-[var(--border)] bg-[var(--surface)] p-4"
+                className="mt-4 rounded-xl border border-[var(--border)] bg-[var(--surface)] p-4"
               >
                 <h2 className="font-display text-sm font-semibold tracking-widest uppercase">
-                  {i + 1}. {sec.title}
+                  {i + 1} of {TUTORIAL_SECTIONS.length} · {sec.title}
                 </h2>
                 <div className="mt-2 space-y-2">
                   {sec.body.map((p, j) => (
@@ -10115,9 +10527,27 @@ export function App() {
                     </p>
                   ))}
                 </div>
+                <div className="mt-4 flex gap-2">
+                  <button
+                    type="button"
+                    disabled={i === 0}
+                    onClick={() => setTutorialStep(i - 1)}
+                    className="font-display min-h-10 flex-1 rounded-lg border border-[var(--border)] px-4 py-2 text-[11px] font-semibold tracking-widest uppercase disabled:opacity-40"
+                  >
+                    ← Previous
+                  </button>
+                  <button
+                    type="button"
+                    disabled={i >= TUTORIAL_SECTIONS.length - 1}
+                    onClick={() => setTutorialStep(i + 1)}
+                    className="font-display min-h-10 flex-1 rounded-lg bg-[var(--accent)] px-4 py-2 text-[11px] font-bold tracking-widest text-[var(--on-accent)] uppercase disabled:opacity-40"
+                  >
+                    Next →
+                  </button>
+                </div>
               </section>
-            ))}
-          </div>
+            );
+          })()}
           <button
             type="button"
             onClick={() => setScreen(run ? "game" : "title")}
@@ -10508,6 +10938,8 @@ export function App() {
               src={heroImg}
               alt="The port city of Vesskar at dusk — cranes, barges, and the great bell tower over dark water"
               className="aspect-[16/10] w-full object-cover"
+              fetchPriority="high"
+              decoding="async"
             />
             <div className="absolute inset-x-0 bottom-0 bg-gradient-to-t from-black/85 via-black/40 to-transparent p-4 pt-16">
               <h1 className="font-display text-3xl font-bold text-[#f3ead2] sm:text-4xl">
@@ -10522,7 +10954,32 @@ export function App() {
 
           <FrontDoorStrip />
 
-          <h2 className="font-display mt-8 text-base font-bold tracking-widest uppercase">
+          <div className="mt-6">
+            <SubNav
+              label="Main menu sections"
+              value={titleView}
+              onChange={(id) => setTitleView(id as typeof titleView)}
+              tabs={[
+                ["play", "▶ Play"],
+                ["learn", "❧ Learn"],
+                ["together", "⚑ Together & Make"],
+                [
+                  "news",
+                  unseenUpdates().length > 0
+                    ? `🆕 What's new (${unseenUpdates().length})`
+                    : "🆕 What's new",
+                ],
+                ["settings", "⚙ Settings"],
+              ]}
+            />
+            <span className="sr-only" aria-live="polite">
+              {whatsNewTick > 0 ? `${unseenUpdates().length} unseen updates` : ""}
+            </span>
+          </div>
+
+          {titleView === "play" && (
+          <>
+          <h2 className="font-display mt-6 text-base font-bold tracking-widest uppercase">
             ▶ Play — continue, or take the seal
           </h2>
           <div className="mt-3 space-y-3">
@@ -10760,7 +11217,12 @@ export function App() {
             })}
           </div>
 
-          <h2 className="font-display mt-8 text-base font-bold tracking-widest uppercase">
+          </>
+          )}
+
+          {titleView === "learn" && (
+          <>
+          <h2 className="font-display mt-6 text-base font-bold tracking-widest uppercase">
             ❧ Learn — how it all works
           </h2>
           <button
@@ -10798,8 +11260,13 @@ export function App() {
             {uiText(settings.language, "people")} — every soul, one screen
           </button>
 
-          <h2 className="font-display mt-8 text-base font-bold tracking-widest uppercase">
-            ⚙ Your copy of the game — settings, news & the dev's door
+          </>
+          )}
+
+          {titleView === "settings" && (
+          <>
+          <h2 className="font-display mt-6 text-base font-bold tracking-widest uppercase">
+            ⚙ Your copy of the game
           </h2>
           <button
             type="button"
@@ -10813,13 +11280,20 @@ export function App() {
           </button>
 
           <div className="mt-3">
-            <WhatsNewPanel />
-          </div>
-          <div className="mt-3">
             <FeedbackPanel compact />
           </div>
+          </>
+          )}
 
-          <h2 className="font-display mt-8 text-base font-bold tracking-widest uppercase">
+          {titleView === "news" && (
+            <div className="mt-6">
+              <WhatsNewPanel onSeenChange={() => setWhatsNewTick((n) => n + 1)} />
+            </div>
+          )}
+
+          {titleView === "together" && (
+          <>
+          <h2 className="font-display mt-6 text-base font-bold tracking-widest uppercase">
             ⚑ Together — one world, up to eight Wardens
           </h2>
           <section className="mt-3 rounded-xl border-2 border-[var(--accent)] bg-[var(--surface)] p-4">
@@ -10891,307 +11365,8 @@ export function App() {
             </button>
           </div>
 
-          <section className="mt-8 rounded-xl border border-[var(--border)] bg-[var(--surface)] p-4">
-            <h2 className="font-display text-xs font-semibold tracking-widest uppercase">
-              {WORLD_LORE.title}
-            </h2>
-            <div className="mt-3 space-y-3 text-[15px] leading-relaxed">
-              {WORLD_LORE.paragraphs.map((p, i) => (
-                <p key={i}>{p}</p>
-              ))}
-            </div>
-          </section>
-
-          <section className="mt-4 rounded-xl border border-[var(--border)] bg-[var(--surface)] p-4">
-            <h2 className="font-display text-xs font-semibold tracking-widest uppercase">
-              How Vesskar works
-            </h2>
-            <ul className="mt-3 list-disc space-y-2 pl-5 text-[15px] leading-relaxed">
-              <li>
-                <strong>Nothing is locked.</strong> Every scene offers kind,
-                selfish, and ruthless roads — and a blank space to{" "}
-                <em>type your own move or words</em>. The city judges what you
-                actually do.
-              </li>
-              <li>
-                <strong>You have a past.</strong> Name your Warden and pick
-                who they were before the seal — ex-smuggler, disgraced
-                Watch, runaway debtor, Guild clerk — and the harbor reacts
-                to it. Then pick a class — Enforcer, Shadow, Voice,
-                Sawbones, Tidewright, Factor, Pitfighter, Bellringer, or
-                Wreckdiver — each with its own backstory, starting strengths,
-                and a skill tree to grow stronger and smarter as you rule.
-              </li>
-              <li>
-                <strong>Choose how sharp the teeth are.</strong> Story,
-                Normal, or Hardcore — where trouble lands harder and a
-                Warden whose Health runs out doesn't wake up in the
-                infirmary. They go on the memorial roll, and the run is
-                over.
-              </li>
-              <li>
-                <strong>The law keeps a book on you, too.</strong> Witnessed
-                crimes and ruthless public acts raise your Wanted level:
-                patrols brief against you, stalls shutter, and at the top
-                the Watch comes collecting in person. Time cools it.
-                Bribes cool it faster.
-              </li>
-              <li>
-                <strong>A city of districts.</strong> Dockyards, Market
-                Quarter, Temple Quarter, Counting-House Row, the Veil
-                Steps — different prices, different dangers, different
-                faces. Traveling takes time off the clock, and the road
-                has its own events.
-              </li>
-              <li>
-                <strong>A home of your own.</strong> Rest free under your
-                own roof, stash goods in your own strongroom, gather your
-                allies there — and build a borrowed room into the Warden's
-                House. Make enough enemies, though, and somebody will try
-                your door in the night.
-              </li>
-              <li>
-                <strong>Twenty-five souls remember.</strong> Friends, rivals, and
-                villains keep score of everything — every one with a history
-                of their own. What you do to a starving kid in Chapter 1 comes
-                back in Chapter 3 — as rescue, or as a knife.
-              </li>
-              <li>
-                <strong>Life happens.</strong> Between the big decisions, the
-                city throws real life at you: muggings, robberies, fires,
-                fevers, betrayals by people you wronged. Being Warden doesn't
-                exempt you.
-              </li>
-              <li>
-                <strong>Work to do.</strong> A main mission against the Pale
-                Ledger, side tasks from the people of the harbor, a Night
-                Market to buy and sell in, and up to two allies — friends who
-                serve gladly, or foes you bind — to send out on errands of
-                your own.
-              </li>
-              <li>
-                <strong>Your body keeps score.</strong> Wounds linger — a
-                wrenched arm weakens you until it's treated — exhaustion
-                blunts your reach, and rest, food, and tonics are real
-                decisions, not decoration.
-              </li>
-              <li>
-                <strong>The city keeps time.</strong> Days turn as you decide.
-                The Night Market opens at dusk, everyone's somewhere
-                different by night, deadlines settle themselves without you,
-                and the dark has its own events.
-              </li>
-              <li>
-                <strong>Five houses, five tempers.</strong> Guild, Watch,
-                crews, Temple — and the Pale Ledger itself — each keep their
-                own standing with you, bending prices, access, and how often
-                trouble finds you. Rise with one and its rivals cool.
-              </li>
-              <li>
-                <strong>Death is permanent.</strong> People can die — on
-                errands you sent them on, in the world's turning, by your
-                choices — and the run keeps them dead: memorial, grief, and
-                blame included.
-              </li>
-              <li>
-                <strong>Loyalty is its own meter.</strong> An ally's trust is
-                not their affection. Starve it and they leave — or sell you
-                to Vex Halloran himself. Feed it, honor it, or answer the
-                betrayal.
-              </li>
-              <li>
-                <strong>Trade is a living.</strong> Fen's cargo exchange
-                bends prices by district, faction, and day; factions buy
-                their wants at contract prices; honest work pays daily —
-                crane shifts, day-books, bounties off Roan's board. And
-                five strangers sell what no stall in Vesskar stocks, at
-                prices stranger than gold, when the weather and hour suit
-                them.
-              </li>
-              <li>
-                <strong>A crew, a rank, a war.</strong> Any soul in the
-                harbor can be sworn into your clan beyond the two ally
-                seats. Deeds climb you from Runner to Boss of the Harbor,
-                and rank pays — a dawn cut, better prices, lost paperwork.
-                Crews and houses can declare open war over turf, and the
-                map remembers who holds what.
-              </li>
-              <li>
-                <strong>Bail is a door with a price.</strong> Sentenced
-                Wardens can post bail — their own coin, an ally's, the
-                Temple's surety, or Fen's fronted bond at a fence's fee.
-                The judge sets the price by the charge; the worst charges
-                get no price at all. Skip on a bond and the harbor collects
-                in heat, record, and trust.
-              </li>
-              <li>
-                <strong>Chances and small things.</strong> Some choices are
-                framed gambles — jackpot to disaster, bent a little by your
-                skills, guaranteed by nothing, all of it written in the
-                chronicle. And the city hides 650 small details in its
-                streets, weather, and hours for Wardens who keep their eyes
-                open; the Codex counts the ones you've found.
-              </li>
-              <li>
-                <strong>The harbor has a mouth.</strong> Say what you like
-                in the freeform box — Vesskar judges deeds, not vocabulary.
-                But push a character past what their nature allows and
-                they'll answer in kind, in their own voice.
-              </li>
-              <li>
-                <strong>Ten endings on the record.</strong> Your stats, your
-                debts, and your grudges decide which one your story earns —
-                and now your children, your concerns, and your road speak in
-                it too.
-              </li>
-              <li>
-                <strong>Three roads, not two.</strong> Good and Evil are
-                duties — and Neutrality is a real stance between them, with
-                its own perks and its own pressures: both sides court you,
-                both sides distrust you, and the middle of the river has an
-                ending weight of its own.
-              </li>
-              <li>
-                <strong>Feelings have names.</strong> Every soul in the
-                harbor holds a felt stance toward you — adoration, liking,
-                respect, fear, contempt, hatred, and the mixtures between —
-                and stances shift as you behave. They bend prices, doors,
-                recruitment, and who eventually sells you out.
-              </li>
-              <li>
-                <strong>The Crier never sleeps.</strong> The harbor's news
-                feed reports real deeds — yours, your allies', your
-                enemies', your businesses' — and whoever trends, for good
-                or ill, feels the coverage move their name in the streets.
-              </li>
-              <li>
-                <strong>Coin has a house.</strong> The counting-house takes
-                savings (safe from thieves, earning interest), lends on
-                terms, and keeps records the law can reach. Carried gold
-                can be taken; banked gold cannot — but default, and the
-                bench hears about it.
-              </li>
-              <li>
-                <strong>Time takes everyone.</strong> The whole cast ages
-                on the world clock. Sickness strikes and can be treated;
-                old age comes for all, at a hundred and twenty-five years
-                at the very most — and natural deaths land on the memorial
-                roll like any other.
-              </li>
-              <li>
-                <strong>Revenge keeps its own calendar.</strong> The
-                wronged plan on their own schedule — weeks, years,
-                generations. The careful insure their deaths in advance:
-                kill a marked soul and their arrangements may still
-                answer. You can arrange the same.
-              </li>
-              <li>
-                <strong>There is a second story.</strong> Beneath the
-                villain's war runs another game entirely, played by a
-                quiet man whose name and history are real, consistent, and
-                discoverable — if you hunt the clues and rumors. Whether
-                he is manipulating you is a question the harbor will not
-                answer for you.
-              </li>
-            </ul>
-          </section>
-
-          <section className="mt-4 rounded-xl border border-[var(--border)] bg-[var(--surface)] p-4">
-            <h2 className="font-display text-xs font-semibold tracking-widest uppercase">
-              Endings found · {new Set(CAMPAIGN_SLOTS.flatMap((n) => slots[n]?.endingsFound ?? [])).size + (CAMPAIGN_SLOTS.some((n) => slots[n]?.secretFound) ? 1 : 0)} of {REGULAR_ENDINGS.length + (CAMPAIGN_SLOTS.some((n) => slots[n]?.secretFound) ? 1 : 0)} · across all ledgers · {CAMPAIGN_SLOTS.reduce((sum, n) => sum + (slots[n]?.runsCompleted ?? 0), 0)} runs finished
-            </h2>
-            <ul className="mt-3 space-y-2">
-              {REGULAR_ENDINGS.map((e) => {
-                const found = CAMPAIGN_SLOTS.some((n) =>
-                  (slots[n]?.endingsFound ?? []).includes(e.id),
-                );
-                const record = CAMPAIGN_SLOTS.map(
-                  (n) => (slots[n]?.endingRecords ?? []).find((r) => r.id === e.id),
-                ).find((r) => r !== undefined);
-                const recordClass = record ? classById(record.classId) : undefined;
-                return (
-                  <li
-                    key={e.id}
-                    className="flex items-baseline justify-between gap-3"
-                  >
-                    <div>
-                      <p
-                        className={`font-semibold ${found ? "" : "text-[var(--dim)]"}`}
-                      >
-                        {found ? e.title : "? ? ?"}
-                      </p>
-                      <p className="text-xs text-[var(--dim)]">
-                        {found ? e.epithet : e.galleryText}
-                      </p>
-                      {found && record && (
-                        <p className="text-xs text-[var(--dim)]">
-                          Earned by Warden {record.wardenName}
-                          {record.buildName ? `, ${record.buildName}` : recordClass ? `, ${recordClass.name}` : ""} — day{" "}
-                          {record.day} of that run · found{" "}
-                          {new Date(record.foundAt).toLocaleDateString("en-US", {
-                            month: "short",
-                            day: "numeric",
-                            year: "numeric",
-                          })}
-                        </p>
-                      )}
-                    </div>
-                    <span
-                      className="font-display shrink-0 text-[10px] tracking-widest uppercase"
-                      style={{
-                        color: found ? "var(--good)" : "var(--dim)",
-                      }}
-                    >
-                      {found ? "Found" : "Unfound"}
-                    </span>
-                  </li>
-                );
-              })}
-            </ul>
-            {CAMPAIGN_SLOTS.some((n) => slots[n]?.secretFound) && (
-              <div className="mt-3 border-t border-[var(--border)] pt-3">
-                {(() => {
-                  const record = CAMPAIGN_SLOTS.map(
-                    (n) => (slots[n]?.endingRecords ?? []).find((r) => r.id === SECRET_ENDING.id),
-                  ).find((r) => r !== undefined);
-                  const recordClass = record ? classById(record.classId) : undefined;
-                  return (
-                    <div className="flex items-baseline justify-between gap-3">
-                      <div>
-                        <p className="font-semibold">{SECRET_ENDING.title}</p>
-                        <p className="text-xs text-[var(--dim)]">{SECRET_ENDING.epithet}</p>
-                        {record && (
-                          <p className="text-xs text-[var(--dim)]">
-                            Earned by Warden {record.wardenName}
-                            {record.buildName ? `, ${record.buildName}` : recordClass ? `, ${recordClass.name}` : ""} — day{" "}
-                            {record.day} of that run · found{" "}
-                            {new Date(record.foundAt).toLocaleDateString("en-US", {
-                              month: "short",
-                              day: "numeric",
-                              year: "numeric",
-                            })}
-                          </p>
-                        )}
-                      </div>
-                      <span
-                        className="font-display shrink-0 text-[10px] tracking-widest uppercase"
-                        style={{ color: "var(--good)" }}
-                      >
-                        Found
-                      </span>
-                    </div>
-                  );
-                })()}
-              </div>
-            )}
-          </section>
-
-          <section className="mt-4 rounded-xl border border-[var(--border)] bg-[var(--surface)] p-4">
-            <h2 className="font-display mb-3 text-xs font-semibold tracking-widest uppercase">
-              The cast — the souls of Vesskar
-            </h2>
-            <CastPanel state={run ?? initialState()} />
-          </section>
+          </>
+          )}
           {saveError && (
             <p className="mt-4 text-sm text-[var(--danger)]" role="alert">
               {saveError}
@@ -11490,7 +11665,7 @@ export function App() {
             </section>
           )}
           <p className="mt-4 text-center text-[13px] text-[var(--dim)]">
-            Escape chance right now: {Math.round(escapeChance(run.schemes, effectivePower(run)) * 100)}%
+            Escape chance right now: {Math.round((ESCAPE_ROUTES.find((r) => r.id === "wall")?.chance(run) ?? 0) * 100)}%
             {run.schemes > 0
               ? ` — ${run.schemes} preparation${run.schemes === 1 ? "" : "s"} laid with the lifers`
               : " — scheme with the lifers to raise it"}
@@ -12114,6 +12289,8 @@ export function App() {
 
         {CHAPTER_STARTS.has(scene.id) && !activeEvent && (
           <img
+            loading="lazy"
+            decoding="async"
             src={CHAPTER_IMAGES[scene.chapter]}
             alt={`Chapter ${scene.chapter}: ${chapter.title}`}
             className="mt-4 aspect-[16/8] w-full rounded-xl object-cover"
@@ -12179,6 +12356,10 @@ export function App() {
                 titleLine={titleById(run.titleId)?.style ?? ""}
               />
             </div>
+            {freeformBox(
+              "outcome",
+              "Answer this moment in your own words before you continue — the harbor judges the deed, and the road onward stays the road you were on.",
+            )}
             <button
               type="button"
               onClick={() => advance(run, outcome.next, outcome.event)}
@@ -12349,7 +12530,8 @@ export function App() {
             value={wardenSub}
             onChange={(id) => setWardenSub(id as typeof wardenSub)}
             tabs={[
-              ["home", "🏠 Home & table"],
+              ["home", "🏠 Home"],
+              ["hearth", "🍲 Table & hearth"],
               ["rest", "🌙 Rest & body"],
               ["skills", `🛡 Skills & path · ${run.skillPoints} pt${run.skillPoints === 1 ? "" : "s"}`],
               ["law", "⚖ Law & the Watch's book"],
@@ -12379,7 +12561,7 @@ export function App() {
               </span>
             </div>
           </Panel>
-          {wardenSub === "home" && <HearthPanel run={run} act={panelAct} actTimed={timedPanelAct} />}
+          {wardenSub === "hearth" && <HearthPanel run={run} act={panelAct} actTimed={timedPanelAct} />}
           {wardenSub === "rest" && (
           <DogPanel
             state={run}
@@ -12807,13 +12989,13 @@ export function App() {
             )}
           </Panel>
 
-          {(run.day >= 2 || hasFlag(run, "met_rook")) && (
+          {wardenSub === "home" && (run.day >= 2 || hasFlag(run, "met_rook")) && (
             <Panel title={`The other climber — ${RIVAL.name}`}>
               <RivalPanel state={run} />
             </Panel>
           )}
 
-          <Panel title={`Home — ${baseLevelDef(run.base.level).name}`}>
+          <Panel title={`Home — ${baseLevelDef(run.base.level).name}`} when={wardenSub === "hearth"}>
             <p className="text-sm leading-relaxed">
               {baseLevelDef(run.base.level).desc}
             </p>
@@ -13144,6 +13326,7 @@ export function App() {
               ["boards", "📌 Boards & bounties"],
               ["venues", "🎪 Pits, sales & Bell Day"],
               ["places", "🗺 Places & travel"],
+              ["districts", "🏘 Districts & advice"],
               ["danger", `🚨 Wanted & framed · heat ${Math.round(run.heat)}`],
             ]}
           />
@@ -13158,10 +13341,12 @@ export function App() {
           {citySub === "boards" && <Round33Panels state={run} act={panelAct} hideInbox hideRumors section="boards" />}
           {citySub === "venues" && <Round33Panels state={run} act={panelAct} hideInbox hideRumors section="arena" />}
           {citySub === "places" && <DistrictMapPanel state={run} onTravel={travelTo} />}
-          {citySub === "places" && <AdvisorPanel state={run} />}
-          <Panel title={`Vesskar — you are in ${districtById(run.district)?.name ?? "The Dockyards"}`} when={citySub === "places"}>
+          {citySub === "districts" && <AdvisorPanel state={run} />}
+          <Panel title={`Vesskar — you are in ${districtById(run.district)?.name ?? "The Dockyards"}`} when={citySub === "districts"}>
             {DISTRICT_IMAGES[run.district] && (
               <img
+                loading="lazy"
+                decoding="async"
                 src={DISTRICT_IMAGES[run.district]}
                 alt={`${districtById(run.district)?.name ?? "This district"} — a painted view`}
                 className="mb-3 aspect-[16/7] w-full rounded-lg object-cover"
@@ -13866,7 +14051,8 @@ export function App() {
             onChange={(id) => setPeopleSub(id as typeof peopleSub)}
             tabs={[
               ["person", "👥 A person, in person"],
-              ["arcs", "🧵 Arcs, letters & the apprentice"],
+              ["arcs", "🧵 Arcs"],
+              ["letters", "✉ Letters & apprentice"],
               ["crew", `🏛 Crew & council · ${run.clan.length + run.allies.length} sworn`],
               ["family", "🏠 Family & concerns"],
               ["afterlife", `⚖ Afterlife & the deep game · ${run.deaths.length} dead`],
@@ -13875,8 +14061,8 @@ export function App() {
           {peopleSub === "afterlife" && <AfterlifePanel state={run} act={panelAct} />}
           {peopleSub === "person" && <Round27PeoplePanels state={run} act={panelAct} section="person" />}
           {peopleSub === "arcs" && <Round27PeoplePanels state={run} act={panelAct} section="arcs" />}
-          {peopleSub === "arcs" && <Round27PeoplePanels state={run} act={panelAct} section="letters" />}
-          {peopleSub === "arcs" && <Round27PeoplePanels state={run} act={panelAct} section="apprentice" />}
+          {peopleSub === "letters" && <Round27PeoplePanels state={run} act={panelAct} section="letters" />}
+          {peopleSub === "letters" && <Round27PeoplePanels state={run} act={panelAct} section="apprentice" />}
           {peopleSub === "crew" && (
           <CouncilPanel
             state={run}
@@ -14003,14 +14189,45 @@ export function App() {
           {systemsSub === "care" && <Round12Panels state={run} act={panelAct} section="care" />}
           {systemsSub === "dark" && <Round12Panels state={run} act={panelAct} section="dark" />}
           {systemsSub === "life" && <Round12Panels state={run} act={panelAct} section="life" />}
-          {systemsSub === "campaign" && <Round13Panel state={run} act={panelAct} />}
-          {systemsSub === "campaign" && <Round14Panels state={run} act={panelAct} />}
+          {systemsSub === "campaign" && (
+            <SubNav
+              span
+              label="Campaign sections"
+              value={campaignSub}
+              onChange={(id) => setCampaignSub(id as typeof campaignSub)}
+              tabs={[
+                ["chair", "🪑 Chair & lieutenants"],
+                ["quiet", "🤫 The quiet man"],
+                ["gov", "🏛 Government & Registry"],
+                ["watch", "🚨 Captivity & the Watch"],
+                ["after", "🌅 Aftermath & campaign"],
+              ]}
+            />
+          )}
+          {systemsSub === "campaign" && campaignSub === "after" && <Round13Panel state={run} act={panelAct} />}
+          {systemsSub === "campaign" && <Round14Panels state={run} act={panelAct} group={campaignSub} />}
           {systemsSub === "life" && <Round15Panels state={run} act={panelAct} />}
-          {systemsSub === "campaign" && <Round16Panels state={run} act={panelAct} busy={false} />}
-          {systemsSub === "campaign" && <Round17Panels state={run} act={panelAct} busy={false} />}
-          {systemsSub === "campaign" && <Round18Panels state={run} act={panelAct} busy={false} />}
-          {systemsSub === "campaign" && <Round20Panels state={run} act={panelAct} busy={false} />}
-          {systemsSub === "wide" && <Round33PanelsB state={run} act={panelAct} />}
+          {systemsSub === "campaign" && <Round16Panels state={run} act={panelAct} busy={false} group={campaignSub} />}
+          {systemsSub === "campaign" && <Round17Panels state={run} act={panelAct} busy={false} group={campaignSub} />}
+          {systemsSub === "campaign" && <Round18Panels state={run} act={panelAct} busy={false} group={campaignSub} />}
+          {systemsSub === "campaign" && <Round20Panels state={run} act={panelAct} busy={false} group={campaignSub} />}
+          {systemsSub === "wide" && (
+            <SubNav
+              span
+              label="Wide harbor sections"
+              value={wideSub}
+              onChange={(id) => setWideSub(id as typeof wideSub)}
+              tabs={[
+                ["informants", "👂 Informants & safehouses"],
+                ["mentor", "🌱 Mentorship & will"],
+                ["ferry", "⛴ Ferryman"],
+                ["faces", "🎭 Faces & bargains"],
+                ["undertide", "🌊 Undertide & the returned"],
+                ["storybook", "📰 Storybook"],
+              ]}
+            />
+          )}
+          {systemsSub === "wide" && <Round33PanelsB state={run} act={panelAct} section={wideSub} />}
             </>
           )}
           {panelTab === "records" && (
@@ -14025,6 +14242,7 @@ export function App() {
               ["money", "🧾 Money & the record"],
               ["cast", "🎭 Cast & city"],
               ["story", "📖 Your story, replayed"],
+              ["feedback", "✉ Tell the dev"],
             ]}
           />
           {recordsSub === "reference" && (
@@ -14095,7 +14313,7 @@ export function App() {
             <CityPanel state={run} />
           </Panel>
           {recordsSub === "story" && <StoryReplayPanel state={run} />}
-          {recordsSub === "story" && <FeedbackPanel compact />}
+          {recordsSub === "feedback" && <FeedbackPanel compact />}
             </>
           )}
           {/* Round thirty-four: the four dedicated homes. Activity
@@ -14110,9 +14328,20 @@ export function App() {
           )}
           {panelTab === "news" && (
             <>
-              <SensesPanel state={run} act={panelAct} />
-              <Round8Panels state={run} act={panelAct} section="press" />
-              <RumorsPanel state={run} />
+              <SubNav
+                span
+                label="News sections"
+                value={newsSub}
+                onChange={(id) => setNewsSub(id as typeof newsSub)}
+                tabs={[
+                  ["now", "🌆 City right now"],
+                  ["press", "📰 Harbor Press"],
+                  ["rumors", "🗣 Rumor mill"],
+                ]}
+              />
+              {newsSub === "now" && <SensesPanel state={run} act={panelAct} />}
+              {newsSub === "press" && <Round8Panels state={run} act={panelAct} section="press" />}
+              {newsSub === "rumors" && <RumorsPanel state={run} />}
             </>
           )}
           {panelTab === "inbox" && (
