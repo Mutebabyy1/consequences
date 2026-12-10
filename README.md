@@ -1,7 +1,7 @@
 # Consequences — standalone deploy package
 
-The complete game (Version 37 — Under the Deck: a below-decks
-round with no gameplay changes, on top of Version 36's typed-words
+The complete game (Version 38 — The Harbor, Organized: view-switching
+organization, What's New, performance and integrity work, on top of Version 37 and Version 36's typed-words
 preset matching, the Organized Harbor & the Afterlife Book, the
 Wide Harbor: the shared Harbor Board of gigs and bounties, the
 Drowned Quarter, the Ferryman's road, nine classes, live NPC

@@ -1,6 +1,6 @@
 # Deploying Consequences — Railway or Render
 
-This folder is the complete game (Version 37, everything included) packaged
+This folder is the complete game (Version 38, everything included) packaged
 to run on a normal web host. One process serves the game page **and** runs
 the multiplayer server — shared worlds, join codes, dawn settlement, chat,
 trades, trials, framing, all of it. Nothing about the game changes.
