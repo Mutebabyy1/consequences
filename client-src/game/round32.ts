@@ -43,7 +43,9 @@
 import {
 addJournal,
 applyEffects,
+calendarOn,
 levelFromXp,
+tideNow,
 type CompanionState,
 type GameState,
 type IronTombstone,
@@ -280,6 +282,9 @@ export function spotRisks(s: GameState, spot: ScavengeSpot): SpotRisks {
   if (season.id === "winter") find -= 14;
   if (spot.tidal && s.weather === "storm") find += 12;
   if (spot.tidal && s.weather === "rain") find += 5;
+  // Version 38: tidal spots roll the printed tide percentage and
+  // the calendar's, exactly as the Tide Bell prints them.
+  if (spot.tidal) find += tideNow(s).scavengePct + (calendarOn(s.day)?.scavengePct ?? 0);
   if (weather.id === "fog") find -= 4;
   const comp = s.r32.companion;
   if (comp?.kind === "kid") find += 10; // Wick knows every heap and stair
@@ -288,6 +293,7 @@ export function spotRisks(s: GameState, spot: ScavengeSpot): SpotRisks {
   find = clamp(find - hungerPct, 20, 95);
   let ambush = 5 + Math.round((districtById(spot.district)?.danger ?? 0.05) * 40);
   if (s.phase === 3) ambush += 4; // searching at night
+  if (spot.tidal && calendarOn(s.day)?.id === "storm_week") ambush += 3; // rich and dangerous, as printed
   if (comp?.kind === "dog" && s.r24.dogWith) ambush = Math.max(1, Math.round(ambush / 2)); // warned is halved
   return {
     findPct: find,

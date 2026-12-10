@@ -6,6 +6,8 @@
 import {
 CAST,
 FACTION_NAMES,
+calendarOn,
+tideNow,
 PHASE_NAMES,
 hasFlag,
 type Effects,
@@ -994,6 +996,9 @@ export function modifiers(s: GameState): Modifiers {
   if (s.factions.ledger >= 50) m.sellBonus += 0.1;
   if (s.factions.temple >= 60) m.healBonus += 5;
   m.shopDiscount = Math.min(m.shopDiscount, 0.5);
+  // The sell side is capped symmetrically: no stack of edges turns
+  // Kasper's counter into a mint.
+  m.sellBonus = Math.min(m.sellBonus, 0.5);
   return m;
 }
 
@@ -1525,6 +1530,7 @@ export const ITEMS: ItemDef[] = [
   // it off Kasper's honest shelves) and fenced at a risk. ---
   {
     id: "contra_salt",
+    exclusive: "eel",
     name: "Pale Salt (contraband, first tier)",
     kind: "Goods",
     price: 25,
@@ -1532,6 +1538,7 @@ export const ITEMS: ItemDef[] = [
   },
   {
     id: "contra_silk",
+    exclusive: "eel",
     name: "Veil Silk (contraband, second tier)",
     kind: "Goods",
     price: 60,
@@ -1539,6 +1546,7 @@ export const ITEMS: ItemDef[] = [
   },
   {
     id: "contra_dust",
+    exclusive: "eel",
     name: "Bell Dust (contraband, third tier)",
     kind: "Goods",
     price: 120,
@@ -1568,7 +1576,11 @@ export function buyPrice(s: GameState, item: ItemDef): number {
 export function sellPrice(s: GameState, item: ItemDef): number {
   const district = districtById(s.district);
   const base = item.price * 0.6 * (1 + modifiers(s).sellBonus);
-  return Math.max(1, Math.round(base * (1 + (district?.sellMod ?? 0))));
+  const raw = Math.max(1, Math.round(base * (1 + (district?.sellMod ?? 0))));
+  // Anti-arbitrage law: Kasper never buys back, same item, same
+  // district, same day, for more than he just sold it for. The
+  // round trip can break even at best — never profit.
+  return Math.min(raw, buyPrice(s, item));
 }
 
 // ---------------- The clock, the streets, the factions ----------------
@@ -1735,6 +1747,10 @@ export function travelRisk(s: GameState, dest: DistrictDef): number {
   if (s.phase === 3) risk += 0.08; // traveling into the night
   if (s.heat >= 50) risk += 0.08; // patrols are out, and looking
   risk += weatherDef(s.weather).travelMod; // fog hides knives; storms hide everything
+  // Version 38: the printed tide and calendar percentages are the
+  // rolled percentages — same numbers, added before the caps.
+  risk += tideNow(s).travelPct / 100;
+  risk += (calendarOn(s.day)?.travelPct ?? 0) / 100;
   if ((s.inventory["passengers_umbrella"] ?? 0) > 0) risk *= 0.5; // Mr. Thank-You's umbrella: the roads behave
   if (s.difficulty === "story") risk *= 0.7;
   if (s.difficulty === "hardcore") risk *= 1.15;
@@ -2163,7 +2179,8 @@ export function itemEffectSummary(item: ItemDef): string {
   if (item.id === "gilded_abacus") parts.push("Carried: selling pays 10% more");
   if (item.id === "ferrymans_token") parts.push("Carried: allies' errands go right 10% more often");
   if (item.id === "salt_key") parts.push("Carried: trouble costs 10% less");
-  if (item.exclusive) parts.push("Sold by one of the harbor's five strangers — nowhere else, ever");
+  if (item.exclusive === "eel") parts.push("Back-room goods — never on an honest shelf");
+  else if (item.exclusive) parts.push("Sold by one of the harbor's five strangers — nowhere else, ever");
   if (item.rewardOnly) parts.push("Earned as an honor — never sold anywhere, by anyone");
   if (item.gear && item.kind === "Weapon")
     parts.push("Carried = armed: the night picks softer targets, and some doors only open to a Warden who looks ready");

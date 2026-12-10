@@ -729,8 +729,12 @@ export function hallBout(
   stake: number,
   rand: () => number = Math.random,
 ): R29Result {
+  const boutsToday = s.flags.filter((f) => f.startsWith(`hallbout_d${s.day}_`)).length;
+  if (boutsToday >= 3)
+    return done(s, "Three self-bouts a day is the Eel's limit — the chalk circle needs fresh blood tomorrow, and yours needs the night to remember its shape.");
   const bad = stakeCheck(s, stake);
   if (bad) return done(s, bad);
+  s = { ...s, flags: [...s.flags, `hallbout_d${s.day}_${boutsToday}`] };
   const bet = Math.floor(stake);
   const p = hallBoutWinChance(s);
   const won = rand() < p + luckLean(s);
@@ -1009,12 +1013,16 @@ export const CONTRA_TIERS = [
   { id: "contra_dust", fence: 185, heat: 16, name: "Bell Dust" },
 ];
 
+const contraToday = (s: GameState, kind: string) =>
+  s.flags.filter((f) => f.startsWith(`${kind}_d${s.day}_`)).length;
+
 export function buyContra(s: GameState, itemId: string): R29Result {
   const tier = CONTRA_TIERS.find((t) => t.id === itemId);
   const item = itemById(itemId);
   if (!tier || !item) return done(s, "The back room does not stock that. It stocks three things, in three weights of sin, and the keeper can recite them in his sleep.");
+  if (contraToday(s, "contrabuy") >= 3) return done(s, "The back room has sold you its day's weight. Even sin keeps a ledger, and today's page is full — tomorrow, the keeper says, without looking up.");
   if (s.gold < item.price) return done(s, `${item.name} runs ${item.price} gold in the back room. Your purse holds ${s.gold} — and the back room's credit is worse than the marker desk's.`);
-  let cur = applyEffects(s, { gold: -item.price, items: { [itemId]: 1 } }).state;
+  let cur = applyEffects(s, { gold: -item.price, items: { [itemId]: 1 }, flags: [`contrabuy_d${s.day}_${contraToday(s, "contrabuy")}`] }).state;
   cur = logMoney(cur, "Trade", -item.price);
   return done(cur, `${item.name} changes hands in the back room — ${item.price} gold, no paper, no names. Fen's fence-price stands at ${tier.fence} gold if you can walk it there unseen; the Watch's price, if it is seen, starts at ${tier.heat} heat and argues upward. It sits in your pack now, heavy the way secrets are heavy.`);
 }
@@ -1023,8 +1031,9 @@ export function fenceContra(s: GameState, itemId: string, rand: () => number = M
   const tier = CONTRA_TIERS.find((t) => t.id === itemId);
   if (!tier) return done(s, "Fen fences three things from the back room. That is not one of them.");
   if ((s.inventory[itemId] ?? 0) < 1) return done(s, `You carry no ${tier.name} to fence.`);
+  if (contraToday(s, "contrafence") >= 2) return done(s, "Fen has fenced his day's weight for you and will not touch more until tomorrow — a fence who moves too much in a day becomes a landmark, and landmarks get watched.");
   const st = pctTotal(s, "stealth");
-  let cur = applyEffects(s, { items: { [itemId]: -1 } }).state;
+  let cur = applyEffects(s, { items: { [itemId]: -1 }, flags: [`contrafence_d${s.day}_${contraToday(s, "contrafence")}`] }).state;
   if (rand() * 100 < st + 25) {
     cur = applyEffects(cur, { gold: tier.fence }).state;
     cur = logMoney(cur, "Trade", tier.fence);

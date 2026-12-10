@@ -17,6 +17,8 @@
 import {
 CAST,
 addJournal,
+calendarOn,
+shiftGoldBaseline,
 applyEffects,
 cassianDiscovered,
 hasFlag,
@@ -209,7 +211,7 @@ export function bankDeposit(
   const amt = Math.max(0, Math.min(Math.floor(amount), s.gold));
   if (amt <= 0) return { state: s, note: "Nothing to deposit — your purse is lighter than your intentions." };
   return {
-    state: logMoney({ ...s, gold: s.gold - amt, bank: { ...s.bank, savings: s.bank.savings + amt } }, "Bank", -amt),
+    state: logMoney(shiftGoldBaseline({ ...s, gold: s.gold - amt, bank: { ...s.bank, savings: s.bank.savings + amt } }, -amt), "Bank", -amt),
     note: `${amt} gold into the Counting-House vault, under your name and the bank's seal. Muggers can lift a purse; they cannot lift a ledger line. The Crier does not print deposits. The bank, however, remembers everything — and judges may ask.`,
   };
 }
@@ -221,7 +223,7 @@ export function bankWithdraw(
   const amt = Math.max(0, Math.min(Math.floor(amount), s.bank.savings));
   if (amt <= 0) return { state: s, note: "The vault holds nothing of yours to withdraw." };
   return {
-    state: logMoney({ ...s, gold: s.gold + amt, bank: { ...s.bank, savings: s.bank.savings - amt } }, "Bank", amt),
+    state: logMoney(shiftGoldBaseline({ ...s, gold: s.gold + amt, bank: { ...s.bank, savings: s.bank.savings - amt } }, amt), "Bank", amt),
     note: `${amt} gold out of the vault and back into your purse — spendable, and stealable, the way carried coin always is.`,
   };
 }
@@ -238,11 +240,11 @@ export function bankTakeLoan(
   if (amt < 10) return { state: s, note: "The bank lends in earnest or not at all — ten gold and up." };
   const due = s.day + 10;
   return {
-    state: logMoney({
+    state: logMoney(shiftGoldBaseline({
       ...s,
       gold: s.gold + amt,
-      bank: { ...s.bank, loan: amt, loanDueDay: due },
-    }, "Bank", amt),
+      bank: { ...s.bank, loan: amt, loanPrincipal: amt, loanDueDay: due },
+    }, amt), "Bank", amt),
     note: `${amt} gold lent against your name, due on day ${due}, growing at the bank's honest three percent a dawn. Miss the date by more than three dawns and the bank collects its own way: your savings, your heat, your good name — in that order.`,
   };
 }
@@ -254,17 +256,28 @@ export function bankRepay(
   const due = Math.min(s.bank.loan, s.gold);
   if (due <= 0) return { state: s, note: "You owe the bank coin you don't currently carry. It is patient. It is also counting." };
   const left = s.bank.loan - due;
+  const principal = Math.min(s.bank.loan, Math.max(0, s.bank.loanPrincipal ?? s.bank.loan));
+  const interestPaid = Math.min(due, s.bank.loan - principal);
+  const principalPaid = due - interestPaid;
   return {
-    state: logMoney({
+    state: logMoney(shiftGoldBaseline({
       ...s,
       gold: s.gold - due,
-      bank: { ...s.bank, loan: left, loanDueDay: left > 0 ? s.bank.loanDueDay : 0 },
+      // Interest is a real lifetime expense; principal repayment is
+      // own-money movement and shifts the anchor instead.
+      stats: { ...s.stats, goldSpent: s.stats.goldSpent + interestPaid },
+      bank: {
+        ...s.bank,
+        loan: left,
+        loanPrincipal: principal - principalPaid,
+        loanDueDay: left > 0 ? s.bank.loanDueDay : 0,
+      },
       // A loan closed in full is a deed the Honors keep (round nine).
       flags:
         left === 0 && !s.flags.includes("loan_repaid")
           ? [...s.flags, "loan_repaid"]
           : s.flags,
-    }, "Bank", -due),
+    }, -principalPaid), "Bank", -due),
     note:
       left > 0
         ? `${due} gold against the loan — ${left} still stands, and still grows. Partial honesty is still noted, in pencil.`
@@ -1273,16 +1286,39 @@ export function processDawn8(
       const gain = Math.floor(bank.savings * rate);
       if (gain > 0) {
         bank = { ...bank, savings: bank.savings + gain };
+        cur = shiftGoldBaseline(
+          { ...cur, stats: { ...cur.stats, goldEarned: cur.stats.goldEarned + gain } },
+          -gain,
+        );
         if (gain >= 5)
           note(`The Counting-House has posted interest: ${gain} gold on your savings. Banked money works while you sleep — that is the entire religion of the place, and today it tithed to you.`);
       }
     }
     if (bank.loan > 0) {
       bank = { ...bank, loan: bank.loan + Math.ceil(bank.loan * 0.03) };
-      if (!bank.defaulted && bank.loanDueDay > 0 && cur.day > bank.loanDueDay + 3) {
+      // Harbor Day: debts are not collected — the seizure waits
+      // for tomorrow, as the calendar prints.
+      if (!bank.defaulted && bank.loanDueDay > 0 && cur.day > bank.loanDueDay + 3 && calendarOn(cur.day)?.id !== "harbor_day") {
         const seized = Math.min(bank.savings, bank.loan);
-        bank = { ...bank, savings: bank.savings - seized, loan: bank.loan - seized, defaulted: true, loanDueDay: 0 };
-        cur = { ...cur, bank };
+        const principal = Math.min(bank.loan, Math.max(0, bank.loanPrincipal ?? bank.loan));
+        const interestSeized = Math.min(seized, bank.loan - principal);
+        const principalSeized = seized - interestSeized;
+        bank = {
+          ...bank,
+          savings: bank.savings - seized,
+          loan: bank.loan - seized,
+          loanPrincipal: principal - principalSeized,
+          defaulted: true,
+          loanDueDay: 0,
+        };
+        cur = shiftGoldBaseline(
+          {
+            ...cur,
+            bank,
+            stats: { ...cur.stats, goldSpent: cur.stats.goldSpent + interestSeized },
+          },
+          interestSeized,
+        );
         const applied = applyEffects(cur, { heat: 10, factions: { guild: -6 } });
         cur = {
           ...applied.state,

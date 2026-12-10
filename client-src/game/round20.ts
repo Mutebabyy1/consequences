@@ -1048,6 +1048,25 @@ export function processDawn20(s: GameState, rand: () => number = Math.random): {
   // life is not, and the life reshapes around the chosen fate.
   if (cur.freeMode) {
     if (!cur.r20.fate) cur = initFate(cur, rand);
+    // Killed in free roam after the fate read "free" (or "jailed"):
+    // the aftermath still reshapes — the son is seeded from the
+    // death day exactly as if the story had ended him, nine years
+    // old on the day his father died.
+    if (
+      cur.r20.fate !== "killed" &&
+      cur.dead.includes("cassian" as NpcId) &&
+      !cur.r20.gemFound &&
+      cur.r20.gemDay === 0
+    ) {
+      const deathDay =
+        cur.deaths.find((d) => d.npcId === ("cassian" as NpcId))?.day ?? cur.day;
+      cur = withR20(cur, {
+        fate: "killed",
+        fateDay: cur.day,
+        gemBornDay: deathDay - 9 * CHILD_YEAR_DAYS,
+        gemDay: cur.day + 4 + Math.floor(rand() * 8),
+      });
+    }
     const fate = cur.r20.fate;
     if (fate === "killed") {
       if (!cur.r20.gemFound && cur.r20.gemDay > 0 && cur.day >= cur.r20.gemDay && rand() < 0.5) {

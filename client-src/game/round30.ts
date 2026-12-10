@@ -202,8 +202,11 @@ export function mentorCost(s: GameState, m: MentorDef): number {
 }
 
 export function studyAction(s: GameState): { state: GameState; note: string } {
+  if (s.r30.studyDay === s.day)
+    return { state: s, note: "The reading room has given you today's measure. Books, like masters, ration their hours — tomorrow the lamp is lit again." };
   if (s.gold < 4) return { state: s, note: "The Athenaeum's reading room costs 4 gold a day — the desk, the lamp, and the quiet. You don't have it." };
-  const paid = applyEffects(s, { gold: -4 }).state;
+  const paid0 = applyEffects(s, { gold: -4 }).state;
+  const paid: GameState = { ...paid0, r30: { ...paid0.r30, studyDay: s.day } };
   const next = awardXp(paid, "study", "A day in the reading room", 11);
   return {
     state: next,
@@ -1102,14 +1105,25 @@ export function relationshipBook(s: GameState, npcId: NpcId): RelationshipBook |
   const latestMention = [...s.chronicle]
     .reverse()
     .find((c) => firstName.length > 0 && `${c.action} ${c.outcome}`.toLowerCase().includes(firstName));
-  const trail = (s.r30?.regardTrail[npcId] ?? []).map((t, i, arr) => ({
-    day: t.day,
-    regard: t.regard,
-    why:
-      i === arr.length - 1 && latestMention
-        ? latestMention.action
-        : "the days between, doing their slow work",
-  }));
+  const trail = (s.r30?.regardTrail[npcId] ?? []).map((t, i, arr) => {
+    const prev = arr[i - 1];
+    const delta = prev ? t.regard - prev.regard : 0;
+    return {
+      day: t.day,
+      regard: t.regard,
+      why:
+        t.why ??
+        (i === arr.length - 1 && latestMention
+          ? latestMention.action
+          : !prev
+            ? "where things stood when the book first took their measure"
+            : delta > 0
+              ? `warmed by ${delta} since day ${prev.day} — small kindnesses and kept faith, added up`
+              : delta < 0
+                ? `cooled by ${Math.abs(delta)} since day ${prev.day} — slights and sharp turns, added up`
+                : `held steady since day ${prev.day} — nothing you did moved them either way`),
+    };
+  });
   const mendHint =
     regard < 0
       ? (s.dread[npcId] ?? 0) >= 40
@@ -1334,14 +1348,34 @@ export function processDawn30(
 
   // Regard trail: the relationship book's memory. A snapshot when
   // standing moved, or every third day — six kept per person.
-  const trail: Record<string, { day: number; regard: number }[]> = { ...r30.regardTrail };
+  const trail: Record<string, { day: number; regard: number; why?: string }[]> = { ...r30.regardTrail };
   CAST_IDS.forEach((id) => {
     if (next.dead.includes(id)) return;
     const regard = next.relationships[id] ?? 0;
     const list = trail[id] ?? [];
     const lastT = list[list.length - 1];
     if (!lastT || lastT.regard !== regard || next.day - lastT.day >= 3) {
-      trail[id] = [...list, { day: next.day, regard }].slice(-6);
+      // Version 38: every snapshot carries its reason — the latest
+      // deed that named them, or the measured drift since the last
+      // snapshot. No generic filler.
+      const first = (castNameOf(id) ?? "").split(" ")[0]?.toLowerCase() ?? "";
+      const mention =
+        first.length > 0
+          ? [...next.chronicle]
+              .reverse()
+              .find((c) => `${c.action} ${c.outcome}`.toLowerCase().includes(first))
+          : undefined;
+      const delta = lastT ? regard - lastT.regard : 0;
+      const why = mention
+        ? mention.action.slice(0, 200)
+        : !lastT
+          ? "where things stood when the book first took their measure"
+          : delta > 0
+            ? `warmed by ${delta} since day ${lastT.day} — small kindnesses and kept faith, added up`
+            : delta < 0
+              ? `cooled by ${Math.abs(delta)} since day ${lastT.day} — slights and sharp turns, added up`
+              : `held steady since day ${lastT.day} — nothing you did moved them either way`;
+      trail[id] = [...list, { day: next.day, regard, why }].slice(-6);
     }
   });
   r30 = { ...r30, regardTrail: trail };

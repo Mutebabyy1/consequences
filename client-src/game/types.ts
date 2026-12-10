@@ -74,6 +74,18 @@ export interface JournalEntry {
 export interface RunStats {
   goldEarned: number;
   goldSpent: number;
+  /** Version 38 lifetime-book anchor: goldBaseline is the purse
+   *  level the counted earned/spent already explains. At every
+   *  persist, any purse movement the counted paths missed (shop,
+   *  work, business, cargo…) is reconciled into earned/spent, so
+   *  the lifetime book is whole. Own-money moves (bank deposit /
+   *  withdraw, loan principal) shift the baseline instead. */
+  goldBaseline?: number;
+  /** Gross direct purse flows recorded since the last reconcile.
+   *  A buy and a sell inside one persist transition therefore both
+   *  land in the lifetime book instead of cancelling to their net. */
+  goldFlowEarned?: number;
+  goldFlowSpent?: number;
   helped: number; // people whose regard for you rose sharply by your hand
   harmed: number; // people whose regard for you fell sharply by your hand
   betrayals: number;
@@ -318,6 +330,7 @@ export interface NewsItem {
 export interface BankState {
   savings: number;
   loan: number; // outstanding principal + accrued interest
+  loanPrincipal?: number; // principal still owed; loan - this is interest
   loanDueDay: number; // 0 = no loan
   defaulted: boolean; // a default on the record, reachable by courts
 }
@@ -1041,7 +1054,7 @@ export interface R30State {
   respecDay: number; // last day a tree was partially re-learned
   // Feelings, remembered: regard snapshots per soul, so a bubble can
   // say "warming" or "cooling" and mean it.
-  regardTrail: Record<string, { day: number; regard: number }[]>;
+  regardTrail: Record<string, { day: number; regard: number; why?: string }[]>;
   // A life inside: the Salt Cells as a place you can actually live.
   scrip: number; // prison scrip — the inside coin
   cellmateStage: number; // 0..4 — the cellmate's own arc, beat by beat
@@ -1913,6 +1926,7 @@ export interface R12State {
   aliasUntil: number; // dawn the alias holds through
   aliasBlown: boolean; // the alias has been recognized at least once
   sharkOwed: number; // what the loansharks are owed
+  sharkPrincipal?: number; // principal still owed; owed - this is premium
   sharkDue: number; // dawn the shark's patience ends
   sharkStage: number; // collector escalation 0..3
   petKind: string; // "" | "dog" | "cat"
@@ -1953,6 +1967,18 @@ export interface HallWardenEntry {
 }
 
 export interface SaveData {
+  /** Save-format stamp (wave-1 integrity): absent = written before
+   *  the stamp existed; writers now set 1. Readers branch on it
+   *  instead of sniffing fields when a future migration needs to. */
+  v?: number;
+  /** Monotonic write sequence for this ledger: a save carrying an
+   *  older sequence than the stored one is refused server-side, so
+   *  a slow autosave can never overwrite a newer state. */
+  seq?: number;
+  /** The fallen Warden's run, kept while the death/Undertide road
+   *  is being walked so a reload mid-climb loses nothing. Cleared
+   *  when the road resolves (heir, ghost, new soul). */
+  fallenRun?: GameState | null;
   run: GameState | null;
   endingsFound: string[]; // regular endings only, ever
   /** Wardens lost to Hardcore permadeath in this ledger. Optional so
@@ -2561,7 +2587,7 @@ export function relationshipLabel(v: number): string {
   if (v >= 70) return "Devoted";
   if (v >= 40) return "Loyal ally";
   if (v >= 15) return "Warm";
-  if (v > -15) return "Wary";
+  if (v > -15) return "Unwritten";
   if (v > -40) return "Cold";
   if (v > -70) return "Hostile";
   return "Sworn enemy";
@@ -2662,7 +2688,7 @@ const STARTING_RELATIONSHIPS: Record<NpcId, number> = {
   nessa: 5,
   joren: 0,
   ines: 0,
-  vex: -20,
+  vex: -10,
   corin: -10,
   lace: 0,
   ana: 5,
@@ -2672,7 +2698,7 @@ const STARTING_RELATIONSHIPS: Record<NpcId, number> = {
   ivo: -5,
   harrow: -5,
   tammas: 0,
-  rook: -15,
+  rook: -10,
   cassian: 0,
   mirela: 0,
   cato: 0,
@@ -2680,6 +2706,172 @@ const STARTING_RELATIONSHIPS: Record<NpcId, number> = {
   sef: 0,
   runa: 0,
 };
+
+/** Version 38 design law: nobody starts pre-labeled friend or foe.
+ *  Every seed sits inside the neutral band (-10..+10); warmth and
+ *  cold beyond that are earned in play. The why-lines say, in the
+ *  harbor's own terms, why a soul starts a shade warm or cool —
+ *  a reason, never a verdict. */
+export const STARTING_REGARD: Readonly<Record<NpcId, number>> = STARTING_RELATIONSHIPS;
+export const STARTING_REGARD_WHY: Partial<Record<NpcId, string>> = {
+  mara: "Mara keeps the harbor's books and gives a new seal the benefit of the doubt — until the numbers say otherwise.",
+  tomas: "Tomas greets every new Warden like a neighbor first and a question second.",
+  anselm: "Anselm's infirmary door is open to whoever holds the seal; the warmth is for the office, earned by the person later.",
+  nessa: "Nessa sizes up new Wardens with a smile that costs her nothing and promises nothing.",
+  ana: "Ana has buried one Warden already; she is polite to the next one on principle.",
+  verity: "Verity prints the truth about Wardens, so she starts courteous and watches.",
+  vex: "Vex collects debts for the Pale Ledger, and a new Warden is a new name in somebody's book — she starts cool because the Ledger starts cool.",
+  corin: "Corin answers to harder masters than you; a new seal is an unknown quantity in his arithmetic.",
+  ivo: "Ivo trusts slowly and prices everyone; a stranger with a seal gets the stranger's rate.",
+  harrow: "Harrow has seen Wardens come and go; he withholds judgment the way he withholds everything.",
+  rook: "Rook is climbing the same ladder you just stepped onto, so she starts measuring, not welcoming.",
+};
+
+
+// ============================================================
+// TIDES & THE CALENDAR — the harbor's clock and year (Version 38:
+// one definition, in the base module, so every system that prints
+// a tide or calendar percentage rolls exactly that percentage).
+//
+// The year: 112 dawns — four seasons of 28 days. Calendar feasts
+// fall once per 28-day season. Personal aging runs faster than
+// the calendar (story compression, by design): souls age half a
+// year per dawn, children two dawns per year of age. The calendar
+// year governs seasons and feasts; it was never the aging clock.
+// ============================================================
+
+export type TideId = "low" | "rising" | "high" | "falling";
+
+export interface TideDef {
+  id: TideId;
+  name: string;
+  text: string;
+  /** Scavenge modifier at tidal spots, in percentage points —
+   *  printed wherever the tide is charged, and rolled as printed. */
+  scavengePct: number;
+  /** Travel-risk modifier, in percentage points. */
+  travelPct: number;
+  streetsOpen: boolean;
+}
+
+export const TIDES: Record<TideId, TideDef> = {
+  low: {
+    id: "low",
+    name: "Low water",
+    text: "The mud is out: wrecks, doors, and the Quarter's whole second city stand open.",
+    scavengePct: 15,
+    travelPct: -4,
+    streetsOpen: true,
+  },
+  rising: {
+    id: "rising",
+    name: "The flood (rising)",
+    text: "The water is coming back in, ankle by stair by street. Work fast or swim home.",
+    scavengePct: 0,
+    travelPct: 0,
+    streetsOpen: true,
+  },
+  high: {
+    id: "high",
+    name: "High water",
+    text: "The Drowned Quarter is a lake with rooftops. Crossings are by boat, and the streets belong to the tide.",
+    scavengePct: -20,
+    travelPct: 6,
+    streetsOpen: false,
+  },
+  falling: {
+    id: "falling",
+    name: "The ebb (falling)",
+    text: "The water is leaving, and leaving things behind it. The Quarter drains like a held breath let go.",
+    scavengePct: 8,
+    travelPct: -2,
+    streetsOpen: true,
+  },
+};
+
+const TIDE_ORDER: TideId[] = ["low", "rising", "high", "falling"];
+
+/** One full turn of the water per day: the day's four phases are
+ *  always four different tides, and the starting tide advances by
+ *  one each dawn, the way real water keeps its own counsel. */
+export function tideAt(day: number, phase: number): TideDef {
+  const idx = (((day - 1 + phase) % 4) + 4) % 4;
+  return TIDES[TIDE_ORDER[idx]!]!;
+}
+
+export const tideNow = (s: GameState): TideDef => tideAt(s.day, s.phase);
+
+export function tideTable(day: number): { phase: string; tide: TideDef }[] {
+  const names = ["Dawn", "Day", "Dusk", "Night"];
+  return names.map((phase, i) => ({ phase, tide: tideAt(day, i) }));
+}
+
+export interface CalendarDef {
+  id: string;
+  name: string;
+  text: string;
+  seasonDay: number;
+  days: number;
+  /** Travel-risk modifier while it runs, percentage points. */
+  travelPct: number;
+  /** Tidal scavenge modifier while it runs, percentage points. */
+  scavengePct: number;
+}
+
+export const CALENDAR: CalendarDef[] = [
+  {
+    id: "census_day",
+    name: "Census Day",
+    text: "The Registry counts the harbor — every soul, every house, every boat. Runa Halloway's clerks walk the districts with the great book. The count is sacred, and the harbor behaves like it: heat is audited (+3 if your heat stands at 40 or more, −3 if it stands below), names are checked at every corner (+2 travel risk), and a Warden's karma is read against the record in the open.",
+    seasonDay: 4,
+    days: 1,
+    travelPct: 2,
+    scavengePct: 0,
+  },
+  {
+    id: "storm_week",
+    name: "Storm Week",
+    text: "The autumn storms come in off the sea for three days: travel is dear (+8 travel risk), scavenging the tidal spots is rich (+10 to find) and dangerous, and the Drowned Quarter surges — Mirela's bell rings the water warnings and the Quarter rides it out the way it always has, in boats and on roofs.",
+    seasonDay: 11,
+    days: 3,
+    travelPct: 8,
+    scavengePct: 10,
+  },
+  {
+    id: "harbor_day",
+    name: "Harbor Day",
+    text: "The harbor's own holiday: the cranes rest, the bell rings the full changes at noon, the Pits run an exhibition ladder, and every house in Vesskar pretends, for one day, to be one house. The streets are kind (−3 travel risk). Debts are not collected on Harbor Day — bank and shark alike wait for tomorrow. Grudges, officially, are collected as usual.",
+    seasonDay: 18,
+    days: 1,
+    travelPct: -3,
+    scavengePct: 0,
+  },
+  {
+    id: "low_water_fair",
+    name: "The Fair of the Low Water",
+    text: "The Drowned Quarter's festival, held on the year's lowest tides: stalls on the exposed mud, races across the flats, and the sunken market's doors standing open in the daylight for once (+12 to find at tidal spots). The whole harbor comes down to walk the drowned streets dry-shod and remember whose city it also is.",
+    seasonDay: 25,
+    days: 1,
+    travelPct: 0,
+    scavengePct: 12,
+  },
+];
+
+export function calendarOn(day: number): CalendarDef | null {
+  const seasonDay = (((day - 1) % 28) + 28) % 28 + 1;
+  for (const def of CALENDAR) {
+    if (seasonDay >= def.seasonDay && seasonDay < def.seasonDay + def.days) return def;
+  }
+  return null;
+}
+
+export function calendarUpcoming(day: number): { def: CalendarDef; inDays: number } | null {
+  for (let ahead = 1; ahead <= 7; ahead++) {
+    const ev = calendarOn(day + ahead);
+    if (ev && calendarOn(day + ahead - 1)?.id !== ev.id) return { def: ev, inDays: ahead };
+  }
+  return null;
+}
 
 export function initialState(): GameState {
   return {
@@ -2723,7 +2915,7 @@ export function initialState(): GameState {
     base: { level: 0, stash: {} },
     weather: "clear",
     journal: [],
-    stats: { goldEarned: 0, goldSpent: 0, helped: 0, harmed: 0, betrayals: 0 },
+    stats: { goldEarned: 0, goldSpent: 0, goldBaseline: 40, helped: 0, harmed: 0, betrayals: 0 },
     rivalPower: 12,
     trackedQuest: null,
     trackedQuests: [],
@@ -2785,7 +2977,7 @@ export function initialState(): GameState {
     dread: {},
     respect: {},
     news: [],
-    bank: { savings: 0, loan: 0, loanDueDay: 0, defaulted: false },
+    bank: { savings: 0, loan: 0, loanPrincipal: 0, loanDueDay: 0, defaulted: false },
     contingencies: [],
     hits: [],
     revengeDue: [],
@@ -3324,59 +3516,136 @@ export function dedupeNews(items: NewsItem[]): NewsItem[] {
 
 /** Fill in fields added after a save was written, so older runs keep
  *  playing instead of breaking. */
-export function normalizeRun(s: GameState): GameState {
+const fin = (v: unknown): v is number =>
+  typeof v === "number" && Number.isFinite(v);
+const clampFin = (v: unknown, lo: number, hi: number, fallback: number) =>
+  fin(v) ? Math.min(hi, Math.max(lo, v)) : fallback;
+/** A record of counts (inventory, stash, cargo): plain object only,
+ *  no prototype keys, finite positive whole quantities. */
+export function cleanCountRecord(v: unknown): Record<string, number> {
+  if (!v || typeof v !== "object" || Array.isArray(v)) return {};
+  const out: Record<string, number> = {};
+  for (const [k, val] of Object.entries(v as Record<string, unknown>)) {
+    if (k === "__proto__" || k === "constructor" || k === "prototype") continue;
+    if (fin(val) && val > 0) out[k.slice(0, 60)] = Math.min(9999, Math.floor(val));
+  }
+  return out;
+}
+
+export function normalizeRun(input: GameState): GameState {
   const base = initialState();
+  // A run that isn't even an object (corrupt/truncated/tampered)
+  // heals to the fresh-run shape rather than throwing and taking
+  // the whole ledger down with it.
+  const s: GameState =
+    input && typeof input === "object" && !Array.isArray(input)
+      ? input
+      : base;
   const relationships = { ...base.relationships };
-  if (s.relationships) {
+  if (s.relationships && typeof s.relationships === "object") {
     for (const c of CAST) {
       const v = s.relationships[c.id];
-      if (typeof v === "number") relationships[c.id] = v;
+      if (fin(v)) relationships[c.id] = Math.min(100, Math.max(-100, v));
     }
   }
-  return {
+  const factions = { ...base.factions };
+  if (s.factions && typeof s.factions === "object") {
+    for (const f of Object.keys(base.factions) as FactionId[]) {
+      factions[f] = clampFin(s.factions[f], 0, 100, base.factions[f]);
+    }
+  }
+  const deadList: NpcId[] = Array.isArray(s.dead)
+    ? [...new Set(s.dead.filter((d) => CAST.some((c) => c.id === d)))]
+    : [];
+  const healed: GameState = {
     ...base,
     ...s,
     relationships,
-    factions: { ...base.factions, ...(s.factions ?? {}) },
-    flags: Array.isArray(s.flags) ? s.flags : [],
-    chronicle: dedupeChronicle(Array.isArray(s.chronicle) ? s.chronicle : []),
+    factions,
+    // Core fields are validated, not passed through: a bent value
+    // (string, null, out of range) heals to the engine's range or
+    // the fresh-run value — never into the living game.
+    sceneId: typeof s.sceneId === "string" && s.sceneId ? s.sceneId : "arrival",
+    reputation: clampFin(s.reputation, 0, 100, base.reputation),
+    karma: clampFin(s.karma, -100, 100, 0),
+    power: clampFin(s.power, 0, 100, base.power),
+    wealth: clampFin(s.wealth, 0, 100, base.wealth),
+    decisions: fin(s.decisions) ? Math.max(0, Math.floor(s.decisions)) : 0,
+    flags: Array.isArray(s.flags)
+      ? [...new Set(s.flags.filter((f): f is string => typeof f === "string"))].slice(-1200)
+      : [],
+    chronicle: dedupeChronicle(
+      (Array.isArray(s.chronicle) ? s.chronicle : []).filter(
+        (e) => e && typeof e === "object" && typeof e.action === "string" && typeof e.outcome === "string",
+      ),
+    ).slice(-300),
     worldNotes: dedupeWorldNotes(
       Array.isArray(s.worldNotes) ? s.worldNotes : base.worldNotes,
-    ),
-    health: typeof s.health === "number" ? s.health : 100,
-    gold: typeof s.gold === "number" ? s.gold : 40,
-    playerClass: s.playerClass ?? null,
-    skillPoints: typeof s.skillPoints === "number" ? s.skillPoints : 0,
-    skills: Array.isArray(s.skills) ? s.skills : [],
-    allies: Array.isArray(s.allies) ? s.allies.filter((a) => CAST.some((c) => c.id === a)) : [],
-    allyMissions: Array.isArray(s.allyMissions) ? s.allyMissions : [],
-    inventory: s.inventory && typeof s.inventory === "object" ? s.inventory : {},
-    quests: s.quests && typeof s.quests === "object" ? s.quests : {},
-    pendingEvent: s.pendingEvent ?? null,
-    recentEvents: Array.isArray(s.recentEvents) ? s.recentEvents : [],
+    ).slice(0, 60),
+    // A saved living run never legitimately sits at health <= 0
+    // (settle runs before every persist), so the floor is 1.
+    health: clampFin(s.health, 1, 100, 100),
+    gold: fin(s.gold) ? Math.max(0, Math.floor(s.gold)) : 40,
+    playerClass: typeof s.playerClass === "string" ? s.playerClass : null,
+    skillPoints: fin(s.skillPoints) ? Math.max(0, Math.floor(s.skillPoints)) : 0,
+    skills: Array.isArray(s.skills)
+      ? [...new Set(s.skills.filter((x): x is string => typeof x === "string"))]
+      : [],
+    allies: Array.isArray(s.allies)
+      ? [...new Set(s.allies.filter((a) => CAST.some((c) => c.id === a) && !deadList.includes(a)))].slice(0, 2)
+      : [],
+    allyMissions: Array.isArray(s.allyMissions)
+      ? s.allyMissions.filter((m) => m && typeof m === "object" && CAST.some((c) => c.id === m.npcId))
+      : [],
+    inventory: cleanCountRecord(s.inventory),
+    quests:
+      s.quests && typeof s.quests === "object" && !Array.isArray(s.quests)
+        ? Object.fromEntries(
+            Object.entries(s.quests).filter(
+              (e): e is [string, "active" | "done" | "failed"] =>
+                e[1] === "active" || e[1] === "done" || e[1] === "failed",
+            ),
+          )
+        : {},
+    pendingEvent: typeof s.pendingEvent === "string" ? s.pendingEvent : null,
+    recentEvents: Array.isArray(s.recentEvents)
+      ? s.recentEvents.filter((e): e is string => typeof e === "string").slice(-20)
+      : [],
     notices: dedupeNotices(Array.isArray(s.notices) ? s.notices : []),
-    day: typeof s.day === "number" && s.day >= 1 ? Math.floor(s.day) : 1,
-    phase: typeof s.phase === "number" ? Math.min(3, Math.max(0, Math.floor(s.phase))) : 1,
-    fatigue: typeof s.fatigue === "number" ? Math.min(100, Math.max(0, s.fatigue)) : 0,
+    day: fin(s.day) && s.day >= 1 ? Math.floor(s.day) : 1,
+    phase: fin(s.phase) ? Math.min(3, Math.max(0, Math.floor(s.phase))) : 1,
+    fatigue: clampFin(s.fatigue, 0, 100, 0),
     injuries: Array.isArray(s.injuries)
       ? s.injuries.filter((i) => i && INJURIES[i.id])
       : [],
     buffs: Array.isArray(s.buffs) ? s.buffs.filter((b) => b && BUFFS[b.id]) : [],
     loyalty:
-      s.loyalty && typeof s.loyalty === "object" ? { ...s.loyalty } : {},
-    dead: Array.isArray(s.dead)
-      ? s.dead.filter((d) => CAST.some((c) => c.id === d))
+      s.loyalty && typeof s.loyalty === "object"
+        ? Object.fromEntries(
+            Object.entries(s.loyalty)
+              .filter(([k, v]) => CAST.some((c) => c.id === k) && fin(v))
+              .map(([k, v]) => [k, clampFin(v, 0, 100, 50)]),
+          )
+        : {},
+    dead: deadList,
+    deaths: Array.isArray(s.deaths)
+      ? s.deaths
+          .filter((d) => d && typeof d === "object" && CAST.some((c) => c.id === d.npcId))
+          .slice(-40)
       : [],
-    deaths: Array.isArray(s.deaths) ? s.deaths : [],
     questDue:
-      s.questDue && typeof s.questDue === "object" ? { ...s.questDue } : {},
+      s.questDue && typeof s.questDue === "object"
+        ? Object.fromEntries(
+            Object.entries(s.questDue).filter((e) => fin(e[1])),
+          )
+        : {},
     wardenName: typeof s.wardenName === "string" ? s.wardenName.slice(0, 40) : "",
     past: typeof s.past === "string" ? s.past : null,
     difficulty:
       s.difficulty === "story" || s.difficulty === "hardcore"
         ? s.difficulty
         : "normal",
-    heat: typeof s.heat === "number" ? Math.min(100, Math.max(0, s.heat)) : 0,
+    heat: clampFin(s.heat, 0, 100, 0),
     district: typeof s.district === "string" ? s.district : "docks",
     base:
       s.base && typeof s.base === "object"
@@ -3385,10 +3654,7 @@ export function normalizeRun(s: GameState): GameState {
               typeof s.base.level === "number"
                 ? Math.min(3, Math.max(0, Math.floor(s.base.level)))
                 : 0,
-            stash:
-              s.base.stash && typeof s.base.stash === "object"
-                ? { ...s.base.stash }
-                : {},
+            stash: cleanCountRecord(s.base.stash),
           }
         : { level: 0, stash: {} },
     weather: typeof s.weather === "string" ? s.weather : "clear",
@@ -3396,21 +3662,27 @@ export function normalizeRun(s: GameState): GameState {
       Array.isArray(s.journal)
         ? s.journal.filter((j) => j && typeof j.text === "string")
         : [],
-    ),
+    ).slice(-40),
     stats: {
       goldEarned:
-        typeof s.stats?.goldEarned === "number" ? s.stats.goldEarned : 0,
+        fin(s.stats?.goldEarned) ? Math.max(0, Math.floor(s.stats.goldEarned)) : 0,
       goldSpent:
-        typeof s.stats?.goldSpent === "number" ? s.stats.goldSpent : 0,
-      helped: typeof s.stats?.helped === "number" ? s.stats.helped : 0,
-      harmed: typeof s.stats?.harmed === "number" ? s.stats.harmed : 0,
+        fin(s.stats?.goldSpent) ? Math.max(0, Math.floor(s.stats.goldSpent)) : 0,
+      helped: fin(s.stats?.helped) ? Math.max(0, Math.floor(s.stats.helped)) : 0,
+      harmed: fin(s.stats?.harmed) ? Math.max(0, Math.floor(s.stats.harmed)) : 0,
       betrayals:
-        typeof s.stats?.betrayals === "number" ? s.stats.betrayals : 0,
+        fin(s.stats?.betrayals) ? Math.max(0, Math.floor(s.stats.betrayals)) : 0,
+      ...(fin(s.stats?.goldBaseline)
+        ? { goldBaseline: Math.floor(s.stats.goldBaseline) }
+        : {}),
+      ...(fin(s.stats?.goldFlowEarned)
+        ? { goldFlowEarned: Math.max(0, Math.floor(s.stats.goldFlowEarned)) }
+        : {}),
+      ...(fin(s.stats?.goldFlowSpent)
+        ? { goldFlowSpent: Math.max(0, Math.floor(s.stats.goldFlowSpent)) }
+        : {}),
     },
-    rivalPower:
-      typeof s.rivalPower === "number"
-        ? Math.min(100, Math.max(0, s.rivalPower))
-        : 12,
+    rivalPower: clampFin(s.rivalPower, 0, 100, 12),
     trackedQuest: typeof s.trackedQuest === "string" ? s.trackedQuest : null,
     trackedQuests: (() => {
       const raw = Array.isArray(s.trackedQuests)
@@ -3424,10 +3696,12 @@ export function normalizeRun(s: GameState): GameState {
       return list;
     })(),
     talks:
-      s.talks && typeof s.talks === "object" ? { ...s.talks } : {},
+      s.talks && typeof s.talks === "object"
+        ? Object.fromEntries(Object.entries(s.talks).filter((e) => fin(e[1])))
+        : {},
     lastTalkDay:
       s.lastTalkDay && typeof s.lastTalkDay === "object"
-        ? { ...s.lastTalkDay }
+        ? Object.fromEntries(Object.entries(s.lastTalkDay).filter((e) => fin(e[1])))
         : {},
     visited: Array.isArray(s.visited)
       ? s.visited.filter((v) => typeof v === "string")
@@ -3457,10 +3731,12 @@ export function normalizeRun(s: GameState): GameState {
         : null,
     pastText: typeof s.pastText === "string" ? s.pastText.slice(0, 300) : "",
     record: Array.isArray(s.record)
-      ? s.record.filter(
-          (r): r is RecordEntry =>
-            !!r && typeof r === "object" && typeof r.text === "string",
-        )
+      ? s.record
+          .filter(
+            (r): r is RecordEntry =>
+              !!r && typeof r === "object" && typeof r.text === "string",
+          )
+          .slice(-60)
       : [],
     sentence:
       typeof s.sentence === "number"
@@ -3468,7 +3744,9 @@ export function normalizeRun(s: GameState): GameState {
           ? 9999 // round thirty: a life sentence keeps its sentinel
           : Math.min(30, Math.max(0, Math.floor(s.sentence)))
         : 0,
-    arrestPending: s.arrestPending === true,
+    // Trial-pending and serving are mutually exclusive states; a
+    // sentence on the books wins, the stale arrest flag clears.
+    arrestPending: s.arrestPending === true && !(fin(s.sentence) && s.sentence > 0),
     schemes:
       typeof s.schemes === "number"
         ? Math.min(10, Math.max(0, Math.floor(s.schemes)))
@@ -3497,23 +3775,25 @@ export function normalizeRun(s: GameState): GameState {
       : [],
     merchantSeen:
       s.merchantSeen && typeof s.merchantSeen === "object"
-        ? { ...s.merchantSeen }
+        ? Object.fromEntries(Object.entries(s.merchantSeen).filter((e) => fin(e[1])))
         : {},
     workDone:
-      s.workDone && typeof s.workDone === "object" ? { ...s.workDone } : {},
+      s.workDone && typeof s.workDone === "object"
+        ? Object.fromEntries(Object.entries(s.workDone).filter((e) => fin(e[1])))
+        : {},
     gamblesDone:
       s.gamblesDone && typeof s.gamblesDone === "object"
-        ? { ...s.gamblesDone }
+        ? Object.fromEntries(Object.entries(s.gamblesDone).filter((e) => fin(e[1])))
         : {},
     tradesMade:
       typeof s.tradesMade === "number" && s.tradesMade > 0
         ? Math.floor(s.tradesMade)
         : 0,
     clan: Array.isArray(s.clan)
-      ? s.clan.filter(
+      ? [...new Set(s.clan.filter(
           (id): id is NpcId =>
-            typeof id === "string" && CAST.some((c) => c.id === id),
-        )
+            typeof id === "string" && CAST.some((c) => c.id === id) && !deadList.includes(id),
+        ))]
       : [],
     rankScore:
       typeof s.rankScore === "number" && s.rankScore > 0
@@ -3529,14 +3809,21 @@ export function normalizeRun(s: GameState): GameState {
     control: Array.isArray(s.control)
       ? s.control.filter((d): d is string => typeof d === "string")
       : [],
-    partnerId: typeof s.partnerId === "string" ? s.partnerId.slice(0, 40) : "",
+    partnerId:
+      typeof s.partnerId === "string" &&
+      (s.partnerId === "" || s.partnerId.startsWith("gen:") || CAST.some((c) => c.id === s.partnerId))
+        ? s.partnerId.slice(0, 40)
+        : "",
     partnerName:
       typeof s.partnerName === "string" ? s.partnerName.slice(0, 60) : "",
     partnerDay:
       typeof s.partnerDay === "number" && s.partnerDay > 0
         ? Math.floor(s.partnerDay)
         : 0,
-    married: s.married === true,
+    married:
+      s.married === true &&
+      typeof s.partnerId === "string" &&
+      (s.partnerId.startsWith("gen:") || CAST.some((c) => c.id === s.partnerId)),
     expecting:
       s.expecting && typeof s.expecting === "object" && typeof s.expecting.dueDay === "number"
         ? {
@@ -3550,13 +3837,14 @@ export function normalizeRun(s: GameState): GameState {
             (c): c is ChildState =>
               !!c && typeof c === "object" && typeof c.id === "string",
           )
+          .filter((c, i, arr) => arr.findIndex((x) => x.id === c.id) === i)
           .slice(0, 10)
           .map((c) => ({
             id: c.id.slice(0, 24),
             name: typeof c.name === "string" ? c.name.slice(0, 40) : "",
             otherParent:
               typeof c.otherParent === "string" ? c.otherParent.slice(0, 40) : "",
-            bornDay: numOr(c.bornDay, 1),
+            bornDay: Math.min(fin(s.day) ? Math.floor(s.day) : 1, Math.max(1, Math.floor(numOr(c.bornDay, 1)))),
             ageYears: Math.min(80, Math.max(0, numOr(c.ageYears, 0))),
             traits: Array.isArray(c.traits)
               ? c.traits.filter((t): t is string => typeof t === "string").slice(0, 8)
@@ -3581,7 +3869,9 @@ export function normalizeRun(s: GameState): GameState {
           }))
       : [],
     familyActs:
-      s.familyActs && typeof s.familyActs === "object" ? { ...s.familyActs } : {},
+      s.familyActs && typeof s.familyActs === "object"
+        ? Object.fromEntries(Object.entries(s.familyActs).filter((e) => fin(e[1])))
+        : {},
     familyName:
       typeof s.familyName === "string" ? s.familyName.slice(0, 32) : "",
     generation:
@@ -3606,7 +3896,10 @@ export function normalizeRun(s: GameState): GameState {
           )
           .slice(0, 3)
       : [],
-    villainId: typeof s.villainId === "string" && s.villainId ? s.villainId : "vex",
+    villainId:
+      s.villainId === "warden" || CAST.some((c) => c.id === s.villainId)
+        ? (s.villainId as string)
+        : "vex",
     villainReigns: Array.isArray(s.villainReigns)
       ? s.villainReigns
           .filter(
@@ -3662,15 +3955,25 @@ export function normalizeRun(s: GameState): GameState {
           ),
         ).slice(-40)
       : [],
-    bank:
-      s.bank && typeof s.bank === "object"
-        ? {
-            savings: numOr(s.bank.savings, 0),
-            loan: numOr(s.bank.loan, 0),
-            loanDueDay: numOr(s.bank.loanDueDay, 0),
-            defaulted: s.bank.defaulted === true,
-          }
-        : { savings: 0, loan: 0, loanDueDay: 0, defaulted: false },
+    bank: (() => {
+      if (!s.bank || typeof s.bank !== "object")
+        return { savings: 0, loan: 0, loanPrincipal: 0, loanDueDay: 0, defaulted: false };
+      const loan = Math.max(0, Math.floor(numOr(s.bank.loan, 0)));
+      // Older saves did not separate principal from interest. Anchor
+      // principal at the outstanding balance rather than inventing a
+      // premium for dawns already past; new interest is exact.
+      const loanPrincipal = Math.min(
+        loan,
+        Math.max(0, Math.floor(numOr(s.bank.loanPrincipal, loan))),
+      );
+      return {
+        savings: Math.max(0, Math.floor(numOr(s.bank.savings, 0))),
+        loan,
+        loanPrincipal,
+        loanDueDay: Math.max(0, Math.floor(numOr(s.bank.loanDueDay, 0))),
+        defaulted: s.bank.defaulted === true,
+      };
+    })(),
     contingencies: Array.isArray(s.contingencies)
       ? s.contingencies
           .filter(
@@ -3753,7 +4056,7 @@ export function normalizeRun(s: GameState): GameState {
         : 1,
     undertakings:
       s.undertakings && typeof s.undertakings === "object"
-        ? { ...s.undertakings }
+        ? Object.fromEntries(Object.entries(s.undertakings).filter((e) => fin(e[1])))
         : {},
     worldMark:
       s.worldMark && typeof s.worldMark === "object"
@@ -3796,6 +4099,29 @@ export function normalizeRun(s: GameState): GameState {
     r33: normalizeR33(s.r33),
     r34: normalizeR34(s.r34),
   };
+  // Cross-book consistency, provable from the books themselves:
+  // a purged soul is gone forever — never also walking as a ghost.
+  const purgedIds = new Set(
+    Object.values(healed.r34.souls)
+      .filter((soul) => soul.place === "purged")
+      .map((soul) => soul.npcId),
+  );
+  if (purgedIds.size > 0 && healed.r33.npcGhosts.length > 0) {
+    healed.r33 = {
+      ...healed.r33,
+      npcGhosts: healed.r33.npcGhosts.filter((g) => !purgedIds.has(g.npcId)),
+    };
+  }
+  // The secret son is exactly nine on the day his father dies:
+  // bornDay is arithmetic from the death day, never a guess.
+  const cassianDeath = healed.deaths.find((d) => d.npcId === "cassian");
+  if (cassianDeath && healed.r20.gemDay > 0) {
+    const want = cassianDeath.day - 9 * 2; // CHILD_YEAR_DAYS = 2
+    if (healed.r20.gemBornDay !== want) {
+      healed.r20 = { ...healed.r20, gemBornDay: want };
+    }
+  }
+  return healed;
 }
 
 export function defaultR31(): R31State {
@@ -4373,20 +4699,24 @@ export function normalizeR34(raw: unknown): R34State {
     for (const [k, v] of Object.entries(r.souls as Record<string, unknown>)) {
       if (!v || typeof v !== "object") continue;
       const s = v as Partial<R34Soul>;
+      // PURGE IS FINAL and singular: purged is 0 or 1, the place
+      // and the count always agree, and a purged soul holds no mode.
+      const isPurged = s.place === "purged" || num(s.purged, 0, 0, 999) >= 1;
       souls[k.slice(0, 32)] = {
         npcId: str(s.npcId, 32, k),
         name: str(s.name, 60),
-        place: s.place === "bright" || s.place === "ghost" || s.place === "purged" ? s.place : "undertide",
+        place: isPurged ? "purged" : s.place === "bright" || s.place === "ghost" ? s.place : "undertide",
         stage: num(s.stage, 0, 0, 7),
-        mode:
-          s.mode === "killer" || s.mode === "witness" || s.mode === "menace"
+        mode: isPurged
+          ? ""
+          : s.mode === "killer" || s.mode === "witness" || s.mode === "menace"
             ? s.mode
             : "",
         mark: s.mark === "bright" || s.mark === "wicked" ? s.mark : "contested",
         diedDay: num(s.diedDay, 0),
         returnedDay: num(s.returnedDay, 0),
         lastActDay: num(s.lastActDay, 0),
-        purged: num(s.purged, 0, 0, 999),
+        purged: isPurged ? 1 : 0,
         hauntDistrict: str(s.hauntDistrict, 24),
       };
     }
@@ -4511,8 +4841,12 @@ function normalizeR30(raw: unknown, whole?: unknown): R30State {
     for (const [k, val] of Object.entries(r.regardTrail)) {
       if (Array.isArray(val)) {
         regardTrail[k] = val
-          .filter((p): p is { day: number; regard: number } => !!p && typeof p === "object")
-          .map((p) => ({ day: Math.floor(num(p.day, 0)), regard: num(p.regard, 0) }))
+          .filter((p): p is { day: number; regard: number; why?: string } => !!p && typeof p === "object")
+          .map((p) => ({
+            day: Math.floor(num(p.day, 0)),
+            regard: num(p.regard, 0),
+            ...(typeof p.why === "string" && p.why ? { why: p.why.slice(0, 200) } : {}),
+          }))
           .slice(-6);
       }
     }
@@ -5364,6 +5698,14 @@ export function quietFigureName(s: GameState): string {
   return cassianDiscovered(s) ? "Cassian Wren" : "the quiet man";
 }
 
+/** The one name-rendering door: every surface that prints a soul's
+ *  name goes through here, so the quiet man stays "the quiet man"
+ *  until discovery — in lists, selects, chips, and threads alike. */
+export function publicName(s: GameState | null | undefined, id: string): string {
+  if (id === "cassian" && !(s && cassianDiscovered(s))) return "the quiet man";
+  return CAST.find((c) => c.id === id)?.name ?? id;
+}
+
 /** Investigation paper is real before it is legible: the facts a
  *  Warden gathers DO contain the name — in registers, receipts, and
  *  baptismal ink — but a name in unexamined paper is not knowledge.
@@ -5401,6 +5743,7 @@ export function defaultR12(): R12State {
     aliasUntil: 0,
     aliasBlown: false,
     sharkOwed: 0,
+    sharkPrincipal: 0,
     sharkDue: 0,
     sharkStage: 0,
     petKind: "",
@@ -5494,6 +5837,10 @@ function normalizeR12(raw: unknown): R12State {
     aliasUntil: num(r.aliasUntil, 0),
     aliasBlown: r.aliasBlown === true,
     sharkOwed: num(r.sharkOwed, 0, 0, 10000),
+    sharkPrincipal: Math.min(
+      num(r.sharkOwed, 0, 0, 10000),
+      num(r.sharkPrincipal, num(r.sharkOwed, 0, 0, 10000), 0, 10000),
+    ),
     sharkDue: num(r.sharkDue, 0),
     sharkStage: num(r.sharkStage, 0, 0, 3),
     petKind: r.petKind === "dog" || r.petKind === "cat" ? r.petKind : "",
@@ -5648,6 +5995,60 @@ export function judgeKarmaDelta(next: GameState, raw: number): number {
 
 /** Apply an effects block, returning the new state and a readable list of
  *  what changed (for the consequence panel). */
+
+/** Reconcile the lifetime gold book at a persist boundary.
+ *  Invariant after: gold = goldBaseline + (goldEarned - goldSpent)
+ *  is false by construction — instead baseline is reset to
+ *  gold - (earned - spent), and any uncounted purse movement
+ *  since the last reconcile lands in earned or spent. A save
+ *  with no baseline anchors at its current purse: the past is
+ *  not retroactively invented. */
+export function reconcileGoldStats<T extends GameState>(s: T): T {
+  const stats = { ...s.stats };
+  const flowEarned = Math.max(0, Math.floor(stats.goldFlowEarned ?? 0));
+  const flowSpent = Math.max(0, Math.floor(stats.goldFlowSpent ?? 0));
+  stats.goldEarned += flowEarned;
+  stats.goldSpent += flowSpent;
+  delete stats.goldFlowEarned;
+  delete stats.goldFlowSpent;
+  if (stats.goldBaseline === undefined) {
+    stats.goldBaseline = s.gold - (stats.goldEarned - stats.goldSpent);
+    return { ...s, stats };
+  }
+  const expected = stats.goldBaseline + (stats.goldEarned - stats.goldSpent);
+  const uncounted = s.gold - expected;
+  if (uncounted > 0) stats.goldEarned += uncounted;
+  if (uncounted < 0) stats.goldSpent += -uncounted;
+  stats.goldBaseline = s.gold - (stats.goldEarned - stats.goldSpent);
+  return { ...s, stats };
+}
+
+/** Record a direct purse movement's gross amount for the lifetime
+ *  book. Use only where gold was moved directly (shop, cargo,
+ *  merchant coin) rather than through applyEffects, which already
+ *  counts its own movement. Reconcile consumes the pending flow. */
+export function recordGoldFlow<T extends GameState>(s: T, delta: number): T {
+  const amount = Math.floor(Math.abs(delta));
+  if (!amount) return s;
+  return {
+    ...s,
+    stats: {
+      ...s.stats,
+      ...(delta > 0
+        ? { goldFlowEarned: Math.max(0, Math.floor(s.stats.goldFlowEarned ?? 0)) + amount }
+        : { goldFlowSpent: Math.max(0, Math.floor(s.stats.goldFlowSpent ?? 0)) + amount }),
+    },
+  };
+}
+
+/** Own-money movement (bank vault, loan principal): shift the
+ *  baseline by the purse delta so reconcile counts it as
+ *  neither earned nor spent. */
+export function shiftGoldBaseline<T extends GameState>(s: T, purseDelta: number): T {
+  if (s.stats.goldBaseline === undefined) return s;
+  return { ...s, stats: { ...s.stats, goldBaseline: s.stats.goldBaseline + purseDelta } };
+}
+
 export function applyEffects(
   state: GameState,
   effects: Effects,
@@ -5706,8 +6107,10 @@ export function applyEffects(
   ) => {
     const d = effects[key];
     if (d) {
+      const before = next[key];
       next[key] = clamp(next[key] + d, lo, hi);
-      changes.push({ label, delta: d });
+      const actual = next[key] - before;
+      if (actual !== 0) changes.push({ label, delta: actual });
     }
   };
   stat("reputation", "Reputation", 0, 100);
@@ -5716,15 +6119,19 @@ export function applyEffects(
   if (effects.karma) {
     const applied = judgeKarmaDelta(next, effects.karma);
     if (applied !== 0) {
+      const beforeK = next.karma;
       next.karma = clamp(next.karma + applied, -100, 100);
-      changes.push({ label: "Karma", delta: applied });
+      const actualK = next.karma - beforeK;
+      if (actualK !== 0) changes.push({ label: "Karma", delta: actualK });
     }
   }
   stat("power", "Power", 0, 100);
   stat("wealth", "Wealth", 0, 100);
   if (effects.health) {
+    const before = next.health;
     next.health = clamp(next.health + effects.health, 0, 100);
-    changes.push({ label: "Health", delta: effects.health });
+    const actual = next.health - before;
+    if (actual !== 0) changes.push({ label: "Health", delta: actual });
   }
   if (effects.gold) {
     const before = next.gold;
@@ -5732,18 +6139,21 @@ export function applyEffects(
     const moved = next.gold - before;
     if (moved > 0) next.stats.goldEarned += moved;
     if (moved < 0) next.stats.goldSpent += -moved;
-    changes.push({ label: "Gold", delta: effects.gold });
+    if (moved !== 0) changes.push({ label: "Gold", delta: moved });
   }
   if (effects.npcs) {
     for (const [id, d] of Object.entries(effects.npcs)) {
       if (!d) continue;
       const npcId = id as NpcId;
       if (next.dead.includes(npcId)) continue; // the dead keep their score
-      next.relationships[npcId] = clamp((next.relationships[npcId] ?? 0) + d, -100, 100);
-      if (d >= 5) next.stats.helped += 1;
-      if (d <= -5) next.stats.harmed += 1;
+      const beforeRel = next.relationships[npcId] ?? 0;
+      next.relationships[npcId] = clamp(beforeRel + d, -100, 100);
+      const actualRel = next.relationships[npcId] - beforeRel;
+      if (actualRel >= 5) next.stats.helped += 1;
+      if (actualRel <= -5) next.stats.harmed += 1;
       const info = CAST.find((c) => c.id === npcId);
-      changes.push({ label: info ? info.name.split(" ")[0]! : id, delta: d });
+      if (actualRel !== 0)
+        changes.push({ label: info ? info.name.split(" ")[0]! : id, delta: actualRel });
     }
   }
   if (effects.factions) {
@@ -5751,9 +6161,13 @@ export function applyEffects(
     for (const [id, d] of Object.entries(effects.factions)) {
       if (!d) continue;
       const fId = id as FactionId;
-      next.factions[fId] = clamp(next.factions[fId] + d, 0, 100);
-      changes.push({ label: FACTION_NAMES[fId].replace("The ", ""), delta: d });
-      if (d > 0) gains.push({ id: fId, d });
+      if (!(fId in next.factions)) continue;
+      const beforeF = next.factions[fId];
+      next.factions[fId] = clamp(beforeF + d, 0, 100);
+      const actualF = next.factions[fId] - beforeF;
+      if (actualF !== 0)
+        changes.push({ label: FACTION_NAMES[fId].replace("The ", ""), delta: actualF });
+      if (actualF > 0) gains.push({ id: fId, d: actualF });
     }
     // Rivalry: rise fast with one house and its enemies cool on you.
     for (const g of gains) {
@@ -5761,21 +6175,28 @@ export function applyEffects(
       for (const rival of FACTION_RIVALS[g.id]) {
         const slip = -Math.min(4, Math.floor(g.d / 3));
         if (slip === 0) continue;
-        next.factions[rival] = clamp(next.factions[rival] + slip, 0, 100);
-        changes.push({
-          label: `${FACTION_NAMES[rival].replace("The ", "")} (rivalry)`,
-          delta: slip,
-        });
+        const beforeR = next.factions[rival];
+        next.factions[rival] = clamp(beforeR + slip, 0, 100);
+        const actualR = next.factions[rival] - beforeR;
+        if (actualR !== 0)
+          changes.push({
+            label: `${FACTION_NAMES[rival].replace("The ", "")} (rivalry)`,
+            delta: actualR,
+          });
       }
     }
   }
   if (effects.fatigue) {
+    const before = next.fatigue;
     next.fatigue = clamp(next.fatigue + effects.fatigue, 0, 100);
-    changes.push({ label: "Fatigue", delta: effects.fatigue });
+    const actual = next.fatigue - before;
+    if (actual !== 0) changes.push({ label: "Fatigue", delta: actual });
   }
   if (effects.heat) {
+    const before = next.heat;
     next.heat = clamp(next.heat + effects.heat, 0, 100);
-    changes.push({ label: "Wanted", delta: effects.heat });
+    const actual = next.heat - before;
+    if (actual !== 0) changes.push({ label: "Wanted", delta: actual });
   }
   if (effects.injury && INJURIES[effects.injury]) {
     if (!next.injuries.some((i) => i.id === effects.injury)) {
@@ -5800,12 +6221,15 @@ export function applyEffects(
       if (!d) continue;
       const npcId = id as NpcId;
       if (next.dead.includes(npcId)) continue;
-      next.loyalty[npcId] = clamp((next.loyalty[npcId] ?? 50) + d, 0, 100);
+      const beforeL = next.loyalty[npcId] ?? 50;
+      next.loyalty[npcId] = clamp(beforeL + d, 0, 100);
+      const actualL = next.loyalty[npcId] - beforeL;
       const info = CAST.find((c) => c.id === npcId);
-      changes.push({
-        label: `${info ? info.name.split(" ")[0]! : id} — loyalty`,
-        delta: d,
-      });
+      if (actualL !== 0)
+        changes.push({
+          label: `${info ? info.name.split(" ")[0]! : id} — loyalty`,
+          delta: actualL,
+        });
     }
   }
   if (effects.kill && !next.dead.includes(effects.kill)) {
@@ -5835,10 +6259,12 @@ export function applyEffects(
   if (effects.items) {
     for (const [id, d] of Object.entries(effects.items)) {
       if (!d) continue;
-      const qty = Math.max(0, (next.inventory[id] ?? 0) + d);
+      const beforeQty = next.inventory[id] ?? 0;
+      const qty = Math.max(0, beforeQty + d);
       if (qty === 0) delete next.inventory[id];
       else next.inventory[id] = qty;
-      changes.push({ label: "Goods", delta: d });
+      const actualQty = qty - beforeQty;
+      if (actualQty !== 0) changes.push({ label: "Goods", delta: actualQty });
     }
   }
   if (effects.flags) {

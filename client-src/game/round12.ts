@@ -22,6 +22,7 @@ import {
 CAST,
 INJURIES,
 addJournal,
+calendarOn,
 applyEffects, levelFromXp, type GameState,
 type NpcId,
 type R12Letter,
@@ -38,7 +39,7 @@ export const clamp12 = (v: number, lo: number, hi: number) =>
 const pick12 = <T,>(arr: readonly T[], r: number): T =>
   arr[Math.min(arr.length - 1, Math.max(0, Math.floor(r * arr.length)))]!;
 export const npcName = (id: string): string =>
-  CAST.find((c) => c.id === id)?.name ?? id;
+  id === "cassian" ? "the quiet man" : (CAST.find((c) => c.id === id)?.name ?? id);
 const alive = (s: GameState, id: NpcId) => !s.dead.includes(id);
 
 /** A PanelResult, same shape the other rounds' panels return. */
@@ -977,7 +978,18 @@ export function blackmailNpc(s: GameState, npc: NpcId, rand: () => number = Math
 export function borrowShark(s: GameState, amount: 40 | 80): R12Result {
   if (s.r12.sharkOwed > 0) return done(s, "The sharks lend once. The second loan is called 'collection', and it isn't money.");
   let cur = applyEffects(s, { gold: amount }).state;
-  cur = withR12(cur, { sharkOwed: Math.round(amount * 1.5), sharkDue: s.day + 4, sharkStage: 0 });
+  // Loan principal is not earnings: uncount it, shift the anchor.
+  cur = {
+    ...cur,
+    stats: {
+      ...cur.stats,
+      goldEarned: Math.max(0, cur.stats.goldEarned - amount),
+      ...(cur.stats.goldBaseline !== undefined
+        ? { goldBaseline: cur.stats.goldBaseline + amount }
+        : {}),
+    },
+  };
+  cur = withR12(cur, { sharkOwed: Math.round(amount * 1.5), sharkPrincipal: amount, sharkDue: s.day + 4, sharkStage: 0 });
   return done(cur, `${amount} gold, counted fast, no paper, from a man whose smile has a rate attached: ${Math.round(amount * 1.5)} owed in four dawns. The bank charges interest. The sharks charge interest and keep a list of your doors.`);
 }
 
@@ -986,7 +998,20 @@ export function repayShark(s: GameState): R12Result {
   if (owed <= 0) return done(s, "You owe the sharks nothing. Keep it that way; it's the cheapest money in Vesskar.");
   if (s.gold < owed) return done(s, `The sharks want ${owed} gold — all of it, their arithmetic doesn't do 'part'. You hold ${s.gold}.`);
   let cur = applyEffects(s, { gold: -owed }).state;
-  cur = withR12(cur, { sharkOwed: 0, sharkDue: 0, sharkStage: 0 });
+  const principal = Math.min(owed, Math.max(0, s.r12.sharkPrincipal ?? owed));
+  cur = {
+    ...cur,
+    stats: {
+      ...cur.stats,
+      // applyEffects counted the whole payment as spent. Principal
+      // is own-money movement; the premium stays spent, exactly.
+      goldSpent: Math.max(0, cur.stats.goldSpent - principal),
+      ...(cur.stats.goldBaseline !== undefined
+        ? { goldBaseline: cur.stats.goldBaseline - principal }
+        : {}),
+    },
+  };
+  cur = withR12(cur, { sharkOwed: 0, sharkPrincipal: 0, sharkDue: 0, sharkStage: 0 });
   return done(cur, `Paid in full: ${owed} gold, and the man folds his list away with something almost like respect. Almost. The harbor notes that you settle — with banks and with sharks alike, that's a reputation too.`);
 }
 
@@ -1556,7 +1581,9 @@ export function processDawn12(
   }
 
   // ---- The sharks collect (addition 6) ----
-  if (R().sharkOwed > 0 && cur.day > R().sharkDue) {
+  // Harbor Day: debts are not collected — even the sharks keep
+  // the holiday, and collect tomorrow instead.
+  if (R().sharkOwed > 0 && cur.day > R().sharkDue && calendarOn(cur.day)?.id !== "harbor_day") {
     const grown = Math.round(R().sharkOwed * 1.08);
     const stage = Math.min(3, R().sharkStage + 1);
     cur = withR12(cur, { sharkOwed: grown, sharkDue: cur.day + 2, sharkStage: stage });
@@ -1566,7 +1593,24 @@ export function processDawn12(
       note("A collector called — professionally, with a friend. The conversation cost you −6 Health and no coin at all, which was the point of the conversation. The debt stands, larger.");
     } else {
       const seized = Math.min(cur.gold, 20);
+      const owedBefore = R().sharkOwed;
+      const principalBefore = Math.min(owedBefore, Math.max(0, R().sharkPrincipal ?? owedBefore));
+      const principalSeized = Math.max(0, seized - (owedBefore - principalBefore));
       cur = applyEffects(cur, { gold: -seized, health: -6 }).state;
+      cur = {
+        ...cur,
+        stats: {
+          ...cur.stats,
+          goldSpent: Math.max(0, cur.stats.goldSpent - principalSeized),
+          ...(cur.stats.goldBaseline !== undefined
+            ? { goldBaseline: cur.stats.goldBaseline - principalSeized }
+            : {}),
+        },
+      };
+      cur = withR12(cur, {
+        sharkOwed: Math.max(0, owedBefore - seized),
+        sharkPrincipal: principalBefore - principalSeized,
+      });
       note(`The sharks collected in kind: ${seized} gold taken from the house, and a reminder delivered at −6 Health. Bank loans default in paper. Shark loans default in person.`);
     }
   }

@@ -236,11 +236,13 @@ export function judgeTrial(args: {
   if (score >= 58) {
     return {
       verdict: "acquitted",
-      fine: 0,
+      // Version 38: restitution is paid even on acquittal — the
+      // plea's whole weight is the coin, and the coin moves.
+      fine: plea === "restitution" ? fine : 0,
       days: 0,
       text:
         plea === "restitution"
-          ? `${judge.name} accepts the restitution with a nod that is almost warm. "The court is satisfied. See that the harbor is." The book on you is closed — this time, in front of witnesses.`
+          ? `${judge.name} accepts the restitution — ${fine} gold, counted in front of witnesses — with a nod that is almost warm. "The court is satisfied. See that the harbor is." The book on you is closed — this time, in front of witnesses.`
           : `${judge.name} looks down the bench at the Watch's book, then at you, and closes it. "The court finds the Warden's service outweighs the Warden's offenses. Go — and give me no reason to open this again."`,
     };
   }

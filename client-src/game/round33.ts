@@ -77,6 +77,30 @@ import {
   type R33Rumor,
 } from "./types";
 import { DISTRICTS, districtById, itemById } from "./systems";
+import {
+  CALENDAR,
+  TIDES,
+  calendarOn,
+  calendarUpcoming,
+  tideAt,
+  tideNow,
+  tideTable,
+  type CalendarDef,
+  type TideDef,
+  type TideId,
+} from "./types";
+export {
+  CALENDAR,
+  TIDES,
+  calendarOn,
+  calendarUpcoming,
+  tideAt,
+  tideNow,
+  tideTable,
+  type CalendarDef,
+  type TideDef,
+  type TideId,
+};
 import { pushNews } from "./round8";
 import { merchantById, merchantPresent } from "./round6";
 import { awardXp } from "./round30";
@@ -98,7 +122,7 @@ export const withR33 = (s: GameState, patch: Partial<GameState["r33"]>): GameSta
 });
 
 export const npcName = (id: string): string =>
-  CAST.find((c) => c.id === id)?.name ?? id;
+  id === "cassian" ? "the quiet man" : (CAST.find((c) => c.id === id)?.name ?? id);
 export const firstName = (id: string): string => npcName(id).split(" ")[0] ?? id;
 
 /** A small deterministic stream from the run's own seed, so the
@@ -122,73 +146,6 @@ export function r33Rng(s: GameState, salt: string): () => number {
 // ============================================================
 // 1. TIDES — the harbor's clock (C1)
 // ============================================================
-
-export type TideId = "low" | "rising" | "high" | "falling";
-
-export interface TideDef {
-  id: TideId;
-  name: string;
-  text: string;
-  /** Scavenge/fish modifier in the Drowned Quarter, in percent —
-   *  printed wherever the tide is charged. */
-  scavengePct: number;
-  /** Travel-risk modifier, in percentage points. */
-  travelPct: number;
-  /** Whether the Drowned Quarter's streets can be walked dry. */
-  streetsOpen: boolean;
-}
-
-export const TIDES: Record<TideId, TideDef> = {
-  low: {
-    id: "low",
-    name: "Low water",
-    text: "The mud is out: wrecks, doors, and the Quarter's whole second city stand open.",
-    scavengePct: 15,
-    travelPct: -4,
-    streetsOpen: true,
-  },
-  rising: {
-    id: "rising",
-    name: "The flood (rising)",
-    text: "The water is coming back in, ankle by stair by street. Work fast or swim home.",
-    scavengePct: 0,
-    travelPct: 0,
-    streetsOpen: true,
-  },
-  high: {
-    id: "high",
-    name: "High water",
-    text: "The Drowned Quarter is a lake with rooftops. Crossings are by boat, and the streets belong to the tide.",
-    scavengePct: -20,
-    travelPct: 6,
-    streetsOpen: false,
-  },
-  falling: {
-    id: "falling",
-    name: "The ebb (falling)",
-    text: "The water is leaving, and leaving things behind it. The Quarter drains like a held breath let go.",
-    scavengePct: 8,
-    travelPct: -2,
-    streetsOpen: true,
-  },
-};
-
-/** The tide runs an eight-step cycle across the day's four phases
- *  and the night between: two full turns of the water every day. */
-const TIDE_CYCLE: TideId[] = ["low", "rising", "high", "falling", "low", "rising", "high", "falling"];
-
-export function tideAt(day: number, phase: number): TideDef {
-  const idx = (((day * 3 + phase) % 8) + 8) % 8;
-  return TIDES[TIDE_CYCLE[idx]!]!;
-}
-
-export const tideNow = (s: GameState): TideDef => tideAt(s.day, s.phase);
-
-/** Today's printed tide table — the Gazette carries it daily. */
-export function tideTable(day: number): { phase: string; tide: TideDef }[] {
-  const names = ["Dawn", "Day", "Dusk", "Night"];
-  return names.map((phase, i) => ({ phase, tide: tideAt(day, i) }));
-}
 
 /** Whether the Warden may enter the Drowned Quarter right now, and
  *  the honest reason when they may not. Ferrymen and the Quarter's
@@ -695,6 +652,23 @@ function makeGig(s: GameState, rng: () => number, seq: number): R33Gig {
  *  thread of the run — a job that leads somewhere real. */
 export function refreshBoard(s: GameState, rng: () => number): GameState {
   let cur = s;
+  // A taken contract past its deadline is failed paper: the poster
+  // remembers, the board strikes it, no pay ever lands late.
+  const expired = cur.r33.gigs.filter((g) => g.status === "taken" && g.deadlineDay < cur.day);
+  if (expired.length > 0) {
+    const memory = { ...cur.r33.posterMemory };
+    for (const g of expired) {
+      const key = g.posterId || "board";
+      memory[key] = clamp((memory[key] ?? 0) - 8, -100, 100);
+    }
+    cur = withR33(cur, {
+      gigs: cur.r33.gigs.map((g) =>
+        g.status === "taken" && g.deadlineDay < cur.day ? { ...g, status: "failed" as const } : g,
+      ),
+      posterMemory: memory,
+      stats: { ...cur.r33.stats, gigsFailed: cur.r33.stats.gigsFailed + expired.length },
+    });
+  }
   const kept = cur.r33.gigs.filter(
     (g) => g.status === "taken" || (g.status === "open" && g.deadlineDay >= cur.day),
   );
@@ -777,6 +751,15 @@ export function takeGig(s: GameState, gigId: string): R33Result {
 export function workGig(s: GameState, gigId: string, rng: () => number): R33Result {
   const gig = s.r33.gigs.find((g) => g.id === gigId);
   if (!gig || gig.status !== "taken") return done(s, "That contract isn't in hand.");
+  if (s.day > gig.deadlineDay) {
+    const key = gig.posterId || "board";
+    const cur = withR33(s, {
+      gigs: s.r33.gigs.map((g) => (g.id === gigId ? { ...g, status: "failed" as const } : g)),
+      posterMemory: { ...s.r33.posterMemory, [key]: clamp((s.r33.posterMemory[key] ?? 0) - 8, -100, 100) },
+      stats: { ...s.r33.stats, gigsFailed: s.r33.stats.gigsFailed + 1 },
+    });
+    return done(cur, `Too late: "${gig.title}" was due day ${gig.deadlineDay} and today is day ${s.day}. The poster has struck the paper and remembers the lateness at −8. The board posts fresh work at dawn.`);
+  }
   if (s.district !== gig.district)
     return done(s, `The work is in ${districtById(gig.district)?.name ?? gig.district}. You are in ${districtById(s.district)?.name ?? s.district}. The board pays for arrivals, not intentions.`);
   if (gig.district === "drowned" && !drownedAccess(s).open)
@@ -824,7 +807,12 @@ export function workGig(s: GameState, gigId: string, rng: () => number): R33Resu
 export function betrayGig(s: GameState, gigId: string): R33Result {
   const gig = s.r33.gigs.find((g) => g.id === gigId);
   if (!gig || gig.status !== "taken") return done(s, "That contract isn't in hand.");
-  const fence = Math.floor(gig.pay * 1.6);
+  if (s.day > gig.deadlineDay)
+    return done(s, `Too late to betray what already lapsed: "${gig.title}" was due day ${gig.deadlineDay}. The cargo's moment has passed with the paper.`);
+  // The fence pays three-quarters of the honest price — certain
+  // coin, but never more than keeping the contract pays. Betrayal
+  // is a choice about standing, not a raise.
+  const fence = Math.floor(gig.pay * 0.75);
   const posterKey = gig.posterId || "board";
   const memory = { ...s.r33.posterMemory, [posterKey]: clamp((s.r33.posterMemory[posterKey] ?? 0) - 30, -100, 100) };
   let cur = applyEffects(s, {
@@ -849,7 +837,7 @@ export function betrayGig(s: GameState, gigId: string): R33Result {
   });
   return done(
     cur,
-    `Double-crossed. The cargo fenced for ${fence} gold — more than the honest pay, as it always is the first time. ${gig.posterName} knows. The board knows. The rumor mill is already turning, and posters do not forget a betrayal: it is written in the board's memory at −30.`,
+    `Double-crossed. The cargo fenced for ${fence} gold — three-quarters of the honest pay, certain instead of rolled, and the fence keeps the rest for the risk. ${gig.posterName} knows. The board knows. The rumor mill is already turning, and posters do not forget a betrayal: it is written in the board's memory at −30.`,
   );
 }
 
@@ -928,6 +916,9 @@ export function huntBounty(
   if (s.dead.includes(bounty.targetId as NpcId))
     return done(s, `${bounty.targetName} is on the memorial roll. The board will strike the notice at dawn.`);
   if (mode === "investigate") {
+    if (s.flags.includes(`bounty_dug_${bounty.id}`))
+      return done(s, `You have already dug into the paper behind ${bounty.targetName}'s price. The digging is done; what it found stands.`);
+    s = { ...s, flags: [...s.flags, `bounty_dug_${bounty.id}`] };
     if (!bounty.framed)
       return done(
         s,
@@ -952,13 +943,17 @@ export function huntBounty(
       `The bounty was a frame — planted paper meant to make a hunter do a framer's work. You exposed it instead: ${bounty.targetName} owes you their freedom, the press has the story, and the framing book has a proved case to weigh against the next one.`,
     );
   }
+  const huntFlags = s.flags.filter((f) => f.startsWith(`hunt_d${s.day}_${bounty.id}_`));
+  if (huntFlags.length >= 2)
+    return done(s, `Two hunts on ${bounty.targetName} today is the board's limit — the quarry is warned, the streets are watched, and a third try would be theater. Tomorrow the trail cools.`);
+  s = { ...s, flags: [...s.flags, `hunt_d${s.day}_${bounty.id}_${huntFlags.length}`] };
   const chance = bountyChance(s, bounty, mode === "alive");
   const roll = Math.floor(rng() * 100) + 1;
   if (roll > chance) {
     const cur = applyEffects(s, { health: -6 }).state;
     return done(
       cur,
-      `The hunt fails (rolled ${roll} against ${chance}%). ${bounty.targetName} was warned, or faster, or luckier — the harbor offers all three explanations at the Gull. The bounty stands. Hunts can be tried again; the board is patient.`,
+      `The hunt fails (rolled ${roll} against ${chance}%). ${bounty.targetName} was warned, or faster, or luckier — the harbor offers all three explanations at the Gull. The bounty stands; the board allows two hunts a day on one name.`,
     );
   }
   if (mode === "alive") {
@@ -1526,62 +1521,6 @@ export function ferryShift(s: GameState, rng: () => number): R33Result {
 // ============================================================
 // 12. THE CALENDAR — a living year (B4)
 // ============================================================
-
-export interface CalendarDef {
-  id: string;
-  name: string;
-  text: string;
-  /** Day in the 28-day season when it falls. */
-  seasonDay: number;
-  days: number;
-}
-
-export const CALENDAR: CalendarDef[] = [
-  {
-    id: "census_day",
-    name: "Census Day",
-    text: "The Registry counts the harbor — every soul, every house, every boat. Runa Halloway's clerks walk the districts with the great book. The count is sacred, and the harbor behaves like it: heat is audited, names are checked, and a Warden's karma is read against the record in the open.",
-    seasonDay: 4,
-    days: 1,
-  },
-  {
-    id: "storm_week",
-    name: "Storm Week",
-    text: "The autumn storms come in off the sea for three days: travel is dear, scavenging is rich and dangerous, and the Drowned Quarter surges — Mirela's bell rings the water warnings and the Quarter rides it out the way it always has, in boats and on roofs.",
-    seasonDay: 11,
-    days: 3,
-  },
-  {
-    id: "harbor_day",
-    name: "Harbor Day",
-    text: "The harbor's own holiday: the cranes rest, the bell rings the full changes at noon, the Pits run an exhibition ladder, and every house in Vesskar pretends, for one day, to be one house. Debts are not collected on Harbor Day. Grudges, officially, are.",
-    seasonDay: 18,
-    days: 1,
-  },
-  {
-    id: "low_water_fair",
-    name: "The Fair of the Low Water",
-    text: "The Drowned Quarter's festival, held on the year's lowest tides: stalls on the exposed mud, races across the flats, and the sunken market's doors standing open in the daylight for once. The whole harbor comes down to walk the drowned streets dry-shod and remember whose city it also is.",
-    seasonDay: 25,
-    days: 1,
-  },
-];
-
-export function calendarOn(day: number): CalendarDef | null {
-  const seasonDay = ((day - 1) % 28) + 1;
-  for (const def of CALENDAR) {
-    if (seasonDay >= def.seasonDay && seasonDay < def.seasonDay + def.days) return def;
-  }
-  return null;
-}
-
-export function calendarUpcoming(day: number): { def: CalendarDef; inDays: number } | null {
-  for (let ahead = 1; ahead <= 4; ahead++) {
-    const ev = calendarOn(day + ahead);
-    if (ev && calendarOn(day + ahead - 1)?.id !== ev.id) return { def: ev, inDays: ahead };
-  }
-  return null;
-}
 
 // ============================================================
 // 13. NPC-TRIGGERED EVENTS (A5)
@@ -2232,7 +2171,9 @@ export function attemptStage(fallen: GameState, rng: () => number): R33Result {
   if (roll <= pct) {
     const stageNow = hell.stage + 1;
     cur = withR33(cur, {
-      hell: { ...cur.r33.hell, stage: stageNow, attempts: cur.r33.hell.attempts + 1 },
+      // The attempts braid is per-stage: passing resets it, so the
+      // bonus never accumulates across the whole climb.
+      hell: { ...cur.r33.hell, stage: stageNow, attempts: 0 },
     });
     cur = addJournal(cur, `The Undertide, stage ${stage.n}: ${stage.name} — passed`, `${stage.text} Passed at ${roll} against ${pct}% (${parts.join("; ")}).`);
     return done(
@@ -2245,10 +2186,14 @@ export function attemptStage(fallen: GameState, rng: () => number): R33Result {
   cur = withR33(cur, {
     hell: { ...cur.r33.hell, attempts: cur.r33.hell.attempts + 1 },
   });
-  cur = addJournal(cur, `The Undertide, stage ${stage.n}: ${stage.name} — failed`, `${stage.dread} The attempt failed at ${roll} against ${pct}%. The stage can be attempted again; the Undertide is patient.`);
+  // Failure is not free: the drowned country weighs each failed
+  // climb against the soul — karma slips a point, and the wicked
+  // stages read that slip on the next attempt.
+  cur = { ...cur, karma: Math.max(-100, cur.karma - 1) };
+  cur = addJournal(cur, `The Undertide, stage ${stage.n}: ${stage.name} — failed`, `${stage.dread} The attempt failed at ${roll} against ${pct}%. The stage can be attempted again; the Undertide is patient, and each failure is weighed.`);
   return done(
     cur,
-    `${stage.name} — FAILED (rolled ${roll} against ${pct}%; ${parts.join("; ")}). ${stage.dread} The stage stands open for another attempt. The dead have nothing but time — which is, the drowned country notes, exactly the punishment and exactly the mercy.`,
+    `${stage.name} — FAILED (rolled ${roll} against ${pct}%; ${parts.join("; ")}). ${stage.dread} The stage stands open for another attempt, but failure is weighed here: the soul's karma slips a point (now ${cur.karma}), and the harder stages will read it. The dead have nothing but time — which is, the drowned country notes, exactly the punishment and exactly the mercy.`,
   );
 }
 
@@ -2493,6 +2438,22 @@ export function processDawn33(s: GameState, rng: () => number): GameState {
     });
   }
   cur = withR33(cur, { calendarId: today?.id ?? "", calendarDay: day });
+  // Census Day's audit is real, and printed in its own text:
+  // heat at 40 or more is found and filed (+3); below it, the
+  // count clears the air (−3).
+  if (today?.id === "census_day" && s.r33.calendarDay !== day) {
+    const delta = cur.heat >= 40 ? 3 : -3;
+    cur = applyEffects(cur, { heat: delta }).state;
+    cur = news33(cur, {
+      headline: "The audit closes",
+      body:
+        delta > 0
+          ? `The Registry's count found the Warden's name in more books than one. Heat +3 — audited, filed, and read aloud where it matters.`
+          : `The Registry's count came back clean around the Warden's name. Heat −3 — a quiet page is its own kind of armor.`,
+      slant: "plain",
+      subject: "world",
+    });
+  }
   const upcoming = calendarUpcoming(day);
   if (upcoming && upcoming.inDays === 3) {
     cur = news33(cur, {

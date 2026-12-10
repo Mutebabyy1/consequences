@@ -60,7 +60,7 @@ export const SEASONS = [
 
 /** The harbor's year turns every 112 dawns — four seasons of 28. */
 export function seasonOf(day: number): (typeof SEASONS)[number] {
-  return SEASONS[Math.floor(day / 28) % 4]!;
+  return SEASONS[Math.floor((day - 1) / 28) % 4]!;
 }
 
 // ================= Meals, hunger, the table =================
